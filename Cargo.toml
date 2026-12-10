@@ -1,0 +1,6 @@
+[package]
+name = "fleetr-ctl"
+version = "0.0.0"
+edition = "2021"
+description = "CLI library behind 'fleetr ctl': apply, get, delete, logs, audit."
+publish = false
