@@ -1,0 +1,181 @@
+use super::*;
+use clap::{CommandFactory, Parser};
+use fleetr_api::types::{Deployment, PodPhase};
+
+const DEPLOY: &str = r#"{"kind":"Deployment","metadata":{"name":"web"},
+  "spec":{"replicas":2,"selector":{"app":"web"},
+  "template":{"labels":{"app":"web"},"spec":{"containers":[{"name":"app","image":"oci:/img"}]}}}}"#;
+
+/// Run `args` against `c`; the manifest file "m" holds `manifest`.
+fn ctl(c: &mut InProcess, args: &str, manifest: &str) -> Result<String, Error> {
+    let cli = Cli::try_parse_from(std::iter::once("ctl").chain(args.split_whitespace()))
+        .map_err(|e| Error::Manifest(e.to_string()))?;
+    run(cli, c, &mut |path: &str| {
+        assert_eq!(path, "m");
+        Ok(manifest.to_string())
+    })
+}
+
+fn ok(c: &mut InProcess, args: &str, manifest: &str) -> String {
+    ctl(c, args, manifest).unwrap_or_else(|e| panic!("ctl {args}: {e}"))
+}
+
+#[test]
+fn cli_is_valid() {
+    Cli::command().debug_assert();
+}
+
+#[test]
+fn apply_creates_then_is_idempotent_then_updates_keeping_status() {
+    let mut c = InProcess::default();
+    assert_eq!(ok(&mut c, "apply -f m", DEPLOY), "deployment/web created\n");
+    assert_eq!(
+        ok(&mut c, "apply -f m", DEPLOY),
+        "deployment/web unchanged\n"
+    );
+    assert_eq!(
+        c.api.current_revision(),
+        1,
+        "unchanged apply must not write"
+    );
+
+    // A controller sets status; a later apply must not wipe it.
+    let mut d: Deployment = c.api.get("web", None).unwrap();
+    d.status.ready_replicas = 2;
+    c.api.update(d, Audit::new("ctrl", None)).unwrap();
+    assert_eq!(
+        ok(&mut c, "apply -f m", DEPLOY),
+        "deployment/web unchanged\n"
+    );
+
+    let bigger = DEPLOY.replace("\"replicas\":2", "\"replicas\":3");
+    assert_eq!(
+        ok(&mut c, "apply -f m", &bigger),
+        "deployment/web configured\n"
+    );
+    let d: Deployment = c.api.get("web", None).unwrap();
+    assert_eq!((d.spec.replicas, d.status.ready_replicas), (3, 2));
+}
+
+#[test]
+fn apply_with_stale_resource_version_conflicts() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", DEPLOY);
+    ok(&mut c, "apply -f m", &DEPLOY.replace(":2,", ":3,"));
+    let stale = DEPLOY.replace(r#""name":"web""#, r#""name":"web","resourceVersion":1"#);
+    let err = ctl(&mut c, "apply -f m", &stale).unwrap_err();
+    assert!(
+        matches!(err, Error::Api(ApiError::Conflict { actual: 2 })),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn bad_manifests_write_nothing() {
+    let mut c = InProcess::default();
+    let no_kind = DEPLOY.replace(r#""kind":"Deployment","#, "");
+    let unknown_field = DEPLOY.replace(r#""replicas""#, r#""replica":1,"replicas""#);
+    let bad_kind = DEPLOY.replace("Deployment", "Service");
+    for m in [no_kind, unknown_field, bad_kind, "not json".into()] {
+        let err = ctl(&mut c, "apply -f m", &m).unwrap_err();
+        assert!(matches!(err, Error::Manifest(_)), "{m}: {err:?}");
+    }
+    // The good first object of an array is not written when a later one is bad.
+    let arr = format!(
+        r#"[{DEPLOY}, {{"kind":"Pod","metadata":{{"name":"p"}},"spec":{{"containers":[]}},"x":1}}]"#
+    );
+    assert!(ctl(&mut c, "apply -f m", &arr).is_err());
+    assert_eq!(c.api.current_revision(), 0);
+    // Server-side validation errors are reported with their path.
+    let invalid = DEPLOY.replace("\"replicas\":2", "\"replicas\":-1");
+    let msg = ctl(&mut c, "apply -f m", &invalid).unwrap_err().to_string();
+    assert!(
+        msg.starts_with("invalid: ") && msg.contains("spec.replicas"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn get_table_json_and_time_travel() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", DEPLOY);
+    ok(&mut c, "apply -f m", &DEPLOY.replace(":2,", ":5,"));
+    assert_eq!(
+        ok(&mut c, "get deploy", ""),
+        "NAME  REPLICAS  READY  REV\nweb   5         0      2\n"
+    );
+    assert_eq!(
+        ok(&mut c, "get deployments web --at-rev 1", ""),
+        "NAME  REPLICAS  READY  REV\nweb   2         0      1\n"
+    );
+    let one: Value = serde_json::from_str(&ok(&mut c, "get deployment web -o json", "")).unwrap();
+    assert_eq!(one["spec"]["replicas"], 5);
+    let all: Value = serde_json::from_str(&ok(&mut c, "-o json get deployment", "")).unwrap();
+    assert_eq!(all.as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        ok(&mut c, "get pods", ""),
+        "NAME  PHASE  READY  NODE  REV\n"
+    );
+
+    c.api.compact(2).unwrap();
+    let msg = ctl(&mut c, "get deploy web --at-rev 1", "")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(msg, "revision compacted; the oldest readable revision is 2");
+    let msg = ctl(&mut c, "get deploy web --at-rev 9", "")
+        .unwrap_err()
+        .to_string();
+    assert!(msg.contains("future"), "{msg}");
+    assert_eq!(
+        ctl(&mut c, "get deploy nope", "").unwrap_err().to_string(),
+        "not found"
+    );
+    assert!(ctl(&mut c, "get service", "").is_err());
+}
+
+#[test]
+fn delete_and_audit_record_actor_and_reason() {
+    let mut c = InProcess::default();
+    ok(&mut c, "--as alice apply -f m --reason launch", DEPLOY);
+    assert_eq!(
+        ok(
+            &mut c,
+            "delete deployment web --as bob --reason cleanup",
+            ""
+        ),
+        "deployment/web deleted\n"
+    );
+    assert!(ctl(&mut c, "delete deployment web", "").is_err());
+    assert_eq!(
+        ok(&mut c, "audit", ""),
+        "REV  TYPE    OBJECT          ACTOR  REASON\n\
+         1    put     deployment/web  alice  launch\n\
+         2    delete  deployment/web  bob    cleanup\n"
+    );
+    let j: Value = serde_json::from_str(&ok(&mut c, "audit --from-rev 1 -o json", "")).unwrap();
+    assert_eq!(
+        j,
+        json!([{"rev":2,"type":"delete","kind":"deployment","name":"web","actor":"bob","reason":"cleanup"}])
+    );
+}
+
+#[test]
+fn logs_need_an_existing_pod() {
+    let mut c = InProcess::default();
+    assert_eq!(
+        ctl(&mut c, "logs p", "").unwrap_err().to_string(),
+        "not found"
+    );
+    let pod = r#"{"kind":"Pod","metadata":{"name":"p"},"spec":{"containers":[{"name":"a","image":"oci:/i"}]}}"#;
+    ok(&mut c, "apply -f m", pod);
+    assert_eq!(ok(&mut c, "logs p", ""), "");
+    c.logs.insert("p".into(), "hello\n".into());
+    assert_eq!(ok(&mut c, "logs p", ""), "hello\n");
+    assert_eq!(
+        ok(&mut c, "get pod", ""),
+        format!(
+            "NAME  PHASE    READY  NODE    REV\np     {:?}  false  <none>  1\n",
+            PodPhase::Pending
+        )
+    );
+}

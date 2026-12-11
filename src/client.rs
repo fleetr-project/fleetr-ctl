@@ -1,0 +1,97 @@
+//! The API surface `ctl` talks to, as a trait over JSON objects, plus an in-process
+//! implementation on top of [`fleetr_api::api::Api`] (used by tests and later by
+//! `fleetr dev`). A network client implements the same trait later.
+
+use crate::Error;
+use fleetr_api::api::{Api, Audit, Event};
+use fleetr_api::types::{Deployment, Kind, Node, Pod};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Server operations `ctl` needs. Objects travel as JSON (`kind` not included).
+pub trait Client {
+    fn get(&self, kind: Kind, name: &str, at: Option<u64>) -> Result<Value, Error>;
+    fn list(&self, kind: Kind, at: Option<u64>) -> Result<Vec<Value>, Error>;
+    fn create(&mut self, kind: Kind, obj: Value, audit: Audit) -> Result<Value, Error>;
+    /// Replace; `metadata.resourceVersion` must match the stored object.
+    fn update(&mut self, kind: Kind, obj: Value, audit: Audit) -> Result<Value, Error>;
+    fn delete(&mut self, kind: Kind, name: &str, audit: Audit) -> Result<u64, Error>;
+    /// Every write after `from` (from the oldest retained revision when `None`).
+    fn audit(&self, from: Option<u64>) -> Result<Vec<Event>, Error>;
+    fn logs(&self, pod: &str) -> Result<String, Error>;
+}
+
+/// Run `$body` with `$t` bound to the Rust type of `$kind`.
+macro_rules! by_kind {
+    ($kind:expr, $t:ident => $body:expr) => {
+        match $kind {
+            Kind::Node => {
+                type $t = Node;
+                $body
+            }
+            Kind::Pod => {
+                type $t = Pod;
+                $body
+            }
+            Kind::Deployment => {
+                type $t = Deployment;
+                $body
+            }
+        }
+    };
+}
+
+fn to_value<T: serde::Serialize>(obj: &T) -> Value {
+    serde_json::to_value(obj).expect("resource types always serialize")
+}
+
+fn from_value<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, Error> {
+    serde_json::from_value(v).map_err(|e| Error::Manifest(e.to_string()))
+}
+
+/// Parse `obj` as `kind` and re-serialize it: fills defaults, rejects unknown fields.
+pub fn normalize(kind: Kind, obj: Value) -> Result<Value, Error> {
+    by_kind!(kind, T => Ok(to_value(&from_value::<T>(obj)?)))
+}
+
+/// In-process server. `logs` stands in for the agent's per-Pod log segments.
+// shortcut: logs are a plain map until fleetr-agent#2 defines log segments; replace
+// with a reader over those segments then.
+#[derive(Default)]
+pub struct InProcess {
+    pub api: Api,
+    pub logs: BTreeMap<String, String>,
+}
+
+impl Client for InProcess {
+    fn get(&self, kind: Kind, name: &str, at: Option<u64>) -> Result<Value, Error> {
+        by_kind!(kind, T => Ok(to_value(&self.api.get::<T>(name, at)?)))
+    }
+
+    fn list(&self, kind: Kind, at: Option<u64>) -> Result<Vec<Value>, Error> {
+        by_kind!(kind, T => Ok(self.api.list::<T>(at)?.0.iter().map(to_value).collect()))
+    }
+
+    fn create(&mut self, kind: Kind, obj: Value, audit: Audit) -> Result<Value, Error> {
+        by_kind!(kind, T => Ok(to_value(&self.api.create::<T>(from_value(obj)?, audit)?)))
+    }
+
+    fn update(&mut self, kind: Kind, obj: Value, audit: Audit) -> Result<Value, Error> {
+        by_kind!(kind, T => Ok(to_value(&self.api.update::<T>(from_value(obj)?, audit)?)))
+    }
+
+    fn delete(&mut self, kind: Kind, name: &str, audit: Audit) -> Result<u64, Error> {
+        by_kind!(kind, T => Ok(self.api.delete::<T>(name, None, audit)?))
+    }
+
+    fn audit(&self, from: Option<u64>) -> Result<Vec<Event>, Error> {
+        let from = from.unwrap_or(self.api.compacted_revision());
+        let mut w = self.api.watch(None, from)?;
+        Ok(self.api.poll(&mut w)?)
+    }
+
+    fn logs(&self, pod: &str) -> Result<String, Error> {
+        self.api.get::<Pod>(pod, None)?;
+        Ok(self.logs.get(pod).cloned().unwrap_or_default())
+    }
+}
