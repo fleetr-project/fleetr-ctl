@@ -11,7 +11,7 @@ fn ctl(c: &mut InProcess, args: &str, manifest: &str) -> Result<String, Error> {
     let cli = Cli::try_parse_from(std::iter::once("ctl").chain(args.split_whitespace()))
         .map_err(|e| Error::Manifest(e.to_string()))?;
     run(cli, c, &mut |path: &str| {
-        assert_eq!(path, "m");
+        assert!(path == "m" || path == "m.k", "unexpected path {path}");
         Ok(manifest.to_string())
     })
 }
@@ -178,4 +178,73 @@ fn logs_need_an_existing_pod() {
             PodPhase::Pending
         )
     );
+}
+
+/// `examples/shop.k` from the integration repo (keep the copy in sync).
+const SHOP: &str = include_str!("../fixtures/shop.k");
+
+#[test]
+fn apply_kcl_evaluates_options_and_submits_canonical_objects() {
+    let mut c = InProcess::default();
+    let out = ok(&mut c, "apply -f m.k -D env=prod", SHOP);
+    assert_eq!(out, "deployment/api created\ndeployment/db created\n");
+    let api: Deployment = c.api.get("api", None).unwrap();
+    assert_eq!(api.spec.replicas, 3, "-D env=prod must reach option()");
+    assert_eq!(api.metadata.depends_on[0].name, "db");
+    let probe = &api.spec.template.spec.containers[0].readiness;
+    assert!(matches!(
+        probe,
+        Some(fleetr_api::types::Probe::Http { port: 8080, .. })
+    ));
+
+    // Without -D the default branch applies; only `api` changes.
+    let out = ok(&mut c, "apply -f m.k", SHOP);
+    assert_eq!(out, "deployment/api configured\ndeployment/db unchanged\n");
+    let api: Deployment = c.api.get("api", None).unwrap();
+    assert_eq!(api.spec.replicas, 1);
+}
+
+#[test]
+fn apply_kcl_reports_located_type_errors_and_writes_nothing() {
+    let mut c = InProcess::default();
+    let bad = SHOP.replace("replicas = 1\n", "replicas = \"1\"\n");
+    let err = ctl(&mut c, "apply -f m.k", &bad).unwrap_err().to_string();
+    let line = SHOP
+        .lines()
+        .position(|l| l.trim() == "replicas = 1")
+        .unwrap()
+        + 1;
+    assert!(err.contains("expected int"), "{err}");
+    assert!(
+        err.contains(&format!("m.k:{line}:")),
+        "no m.k:{line}:col in {err}"
+    );
+    assert_eq!(c.api.current_revision(), 0);
+}
+
+#[test]
+fn apply_kcl_reports_failed_schema_checks() {
+    let mut c = InProcess::default();
+    let bad = SHOP.replace("cpuMillis = 500", "cpuMillis = -1");
+    let err = ctl(&mut c, "apply -f m.k", &bad).unwrap_err().to_string();
+    assert!(err.contains("m.k:"), "{err}");
+    assert_eq!(c.api.current_revision(), 0);
+}
+
+#[test]
+fn apply_kcl_output_is_still_validated_by_the_server() {
+    let mut c = InProcess::default();
+    // Well-typed KCL, but an empty image is a fleetr-api validation error.
+    let bad = SHOP.replace("\"oci:/var/lib/fleetr/images/db\"", "\"\"");
+    let err = ctl(&mut c, "apply -f m.k", &bad).unwrap_err();
+    assert!(matches!(err, Error::Api(ApiError::Invalid(_))), "{err}");
+}
+
+#[test]
+fn apply_rejects_bad_defines() {
+    let mut c = InProcess::default();
+    let err = ctl(&mut c, "apply -f m.k -D env", SHOP).unwrap_err();
+    assert!(err.to_string().contains("NAME=VALUE"), "{err}");
+    let err = ctl(&mut c, "apply -f m -D env=prod", DEPLOY).unwrap_err();
+    assert!(err.to_string().contains("only applies to KCL"), "{err}");
 }

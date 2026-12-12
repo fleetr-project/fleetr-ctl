@@ -1,0 +1,70 @@
+//! KCL manifest evaluation (decision: docs/poc-kcl.md in the integration repo).
+//!
+//! The only place that touches the KCL evaluator, so a switch to Nickel changes
+//! this file alone. Source text in, canonical objects (with `kind`) or a located
+//! error out; no files are read here.
+
+use crate::Error;
+use kcl_lang::{Argument, ExecProgramArgs, API};
+use serde_json::Value;
+
+/// Name of the generated schema file inside the evaluated package.
+const SCHEMA_FILE: &str = "fleetr.k";
+
+/// Evaluate `code` (named `filename` in error locations) together with the
+/// generated `fleetr.k`, whose schemas are in scope without an import.
+/// `defines` are `NAME=VALUE` pairs readable with `option("NAME")`.
+///
+/// Every top-level value that is an object with a `kind`, or a list of such
+/// objects, is returned; other top-level values (helpers) are ignored.
+// shortcut: fleetr.k joins the manifest's package instead of being importable
+// (`import fleetr`), since the embedded loader resolves imports from disk; add
+// an on-disk package once manifests span several files.
+pub fn eval(filename: &str, code: &str, defines: &[String]) -> Result<Vec<Value>, Error> {
+    let mut args = Vec::new();
+    for d in defines {
+        let (name, value) = d
+            .split_once('=')
+            .ok_or_else(|| Error::Manifest(format!("-D {d:?}: expected NAME=VALUE")))?;
+        args.push(Argument {
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+    }
+    let exec = ExecProgramArgs {
+        k_filename_list: vec![SCHEMA_FILE.to_string(), filename.to_string()],
+        k_code_list: vec![fleetr_schema::generate(), code.to_string()],
+        args,
+        disable_none: true,
+        ..Default::default()
+    };
+    // A type error comes back as `Err`, a failed `check:` as `Ok` with a message;
+    // both are failures.
+    let result = match API::default().exec_program(&exec) {
+        Err(e) => return Err(Error::Manifest(format!("{e:#}").trim().to_string())),
+        Ok(r) if !r.err_message.is_empty() => {
+            return Err(Error::Manifest(r.err_message.trim().to_string()))
+        }
+        Ok(r) => r,
+    };
+    let top: Value = serde_json::from_str(&result.json_result)
+        .map_err(|e| Error::Manifest(format!("KCL produced unreadable JSON: {e}")))?;
+    let mut objs = Vec::new();
+    for v in top.as_object().into_iter().flat_map(|o| o.values()) {
+        match v {
+            Value::Object(o) if o.contains_key("kind") => objs.push(v.clone()),
+            Value::Array(items) if items.iter().all(|i| i.get("kind").is_some()) => {
+                objs.extend(items.iter().cloned())
+            }
+            _ => {}
+        }
+    }
+    // `db` plus `all = [db, api]` names the same object twice.
+    let mut unique: Vec<Value> = Vec::new();
+    for o in objs {
+        if !unique.contains(&o) {
+            unique.push(o);
+        }
+    }
+    Ok(unique)
+}

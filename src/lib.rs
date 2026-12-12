@@ -2,10 +2,12 @@
 //!
 //! Sans-IO: [`run`] takes parsed arguments, a [`Client`] and a file reader, and
 //! returns the text to print. The `fleetr` binary owns stdin/stdout and the network.
-//! Manifests are JSON objects (or an array of them) in the canonical resource form
-//! plus a top-level `kind` field, until KCL evaluation lands (fleetr-ctl#2).
+//! Manifests are KCL files (`*.k`, evaluated against the generated `fleetr.k`
+//! schema, see [`kcl`]) or JSON objects (or an array of them) in the canonical
+//! resource form plus a top-level `kind` field. The server re-validates both.
 
 pub mod client;
+pub mod kcl;
 
 pub use client::{Client, InProcess};
 use fleetr_api::api::{Audit, Error as ApiError, Event, EventType};
@@ -36,11 +38,14 @@ pub enum Output {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
-    /// Create or update the objects in a JSON manifest.
+    /// Create or update the objects in a manifest (KCL `*.k`, otherwise JSON).
     Apply {
-        /// Manifest path ("-" for stdin).
+        /// Manifest path ("-" for stdin, read as JSON).
         #[arg(short, long)]
         file: String,
+        /// KCL option, readable with `option("NAME")` (repeatable).
+        #[arg(short = 'D', value_name = "NAME=VALUE")]
+        define: Vec<String>,
         /// Why (recorded in the audit log).
         #[arg(long)]
         reason: Option<String>,
@@ -146,10 +151,23 @@ pub fn run(
     match cli.command {
         Command::Apply {
             ref file,
+            ref define,
             ref reason,
         } => {
             let text = read_file(file).map_err(|e| Error::Manifest(format!("{file}: {e}")))?;
-            apply(client, &text, audit(reason.clone()))
+            let items = if file.ends_with(".k") {
+                kcl::eval(file, &text, define)?
+            } else if !define.is_empty() {
+                return Err(Error::Manifest(
+                    "-D only applies to KCL (*.k) manifests".into(),
+                ));
+            } else {
+                match serde_json::from_str(&text).map_err(|e| Error::Manifest(e.to_string()))? {
+                    Value::Array(items) => items,
+                    obj => vec![obj],
+                }
+            };
+            apply(client, items, audit(reason.clone()))
         }
         Command::Get { kind, name, at_rev } => {
             let objs = match &name {
@@ -182,12 +200,7 @@ pub fn run(
 }
 
 /// Create missing objects, update changed ones (keeping their server-set status).
-fn apply(client: &mut dyn Client, text: &str, audit: Audit) -> Result<String, Error> {
-    let parsed: Value = serde_json::from_str(text).map_err(|e| Error::Manifest(e.to_string()))?;
-    let items = match parsed {
-        Value::Array(items) => items,
-        obj => vec![obj],
-    };
+fn apply(client: &mut dyn Client, items: Vec<Value>, audit: Audit) -> Result<String, Error> {
     // Parse everything first so a bad object later in the file writes nothing.
     let mut objs = Vec::new();
     for mut obj in items {
