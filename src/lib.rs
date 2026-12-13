@@ -124,6 +124,10 @@ impl fmt::Display for Error {
                         "revision is in the future; the current revision is {current}"
                     )
                 }
+                ApiError::OutcomeUnknown => write!(
+                    f,
+                    "outcome unknown: the write may or may not have applied; re-read the object and retry if needed"
+                ),
                 ApiError::Corrupt(m) => write!(f, "corrupt stored object: {m}"),
             },
         }

@@ -296,3 +296,10 @@ fn apply_rejects_bad_defines() {
     let err = ctl(&mut c, "apply -f m -D env=prod", DEPLOY).unwrap_err();
     assert!(err.to_string().contains("only applies to KCL"), "{err}");
 }
+
+#[test]
+fn outcome_unknown_tells_the_user_to_re_read() {
+    let msg = Error::Api(ApiError::OutcomeUnknown).to_string();
+    assert!(msg.contains("outcome unknown"), "{msg}");
+    assert!(msg.contains("re-read"), "{msg}");
+}
