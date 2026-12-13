@@ -142,8 +142,9 @@ pub fn parse_kind(s: &str) -> Result<Kind, String> {
         "node" | "nodes" | "no" => Ok(Kind::Node),
         "pod" | "pods" | "po" => Ok(Kind::Pod),
         "deployment" | "deployments" | "deploy" => Ok(Kind::Deployment),
+        "lease" | "leases" => Ok(Kind::Lease),
         _ => Err(format!(
-            "unknown kind {s:?} (expected node, pod or deployment)"
+            "unknown kind {s:?} (expected node, pod, deployment or lease)"
         )),
     }
 }
@@ -262,7 +263,10 @@ fn apply_one(
             }
             Err(e) => return Err(e),
             Ok(existing) => {
-                obj["status"] = existing["status"].clone();
+                // Kinds without a status (Lease) have none to keep.
+                if let Some(status) = existing.get("status") {
+                    obj["status"] = status.clone();
+                }
                 // The scheduler binds a Pod by setting spec.nodeName; a manifest that leaves
                 // it unset must not unbind the Pod. A manifest naming a node overwrites it.
                 if kind == Kind::Pod && obj["spec"]["nodeName"].is_null() {
@@ -318,6 +322,10 @@ fn object_table(kind: Kind, objs: &[Value]) -> String {
             ("REPLICAS", "/spec/replicas"),
             ("READY", "/status/readyReplicas"),
             ("REV", "/metadata/resourceVersion"),
+        ],
+        Kind::Lease => &[
+            ("NAME", "/metadata/name"),
+            ("RENEW-TIME-MS", "/spec/renewTimeMs"),
         ],
     };
     let rows = objs

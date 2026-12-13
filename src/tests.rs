@@ -146,6 +146,37 @@ fn get_table_json_and_time_travel() {
     assert!(ctl(&mut c, "get service", "").is_err());
 }
 
+const LEASE: &str = r#"{"kind":"Lease","metadata":{"name":"node-a"},"spec":{"renewTimeMs":1500}}"#;
+
+#[test]
+fn lease_apply_and_get_round_trip() {
+    let mut c = InProcess::default();
+    assert_eq!(ok(&mut c, "apply -f m", LEASE), "lease/node-a created\n");
+    assert_eq!(ok(&mut c, "apply -f m", LEASE), "lease/node-a unchanged\n");
+    let l: fleetr_api::types::Lease = c.api.get("node-a", None).unwrap();
+    assert_eq!(l.spec.renew_time_ms, 1500);
+
+    // Plural and singular kind names, table columns, and an in-place update.
+    let want = "NAME    RENEW-TIME-MS\nnode-a  1500\n";
+    assert_eq!(ok(&mut c, "get leases", ""), want);
+    assert_eq!(ok(&mut c, "get lease node-a", ""), want);
+    assert_eq!(
+        ok(&mut c, "apply -f m", &LEASE.replace("1500", "2500")),
+        "lease/node-a configured\n"
+    );
+    assert_eq!(
+        ok(&mut c, "get lease node-a", ""),
+        "NAME    RENEW-TIME-MS\nnode-a  2500\n"
+    );
+    let one: Value = serde_json::from_str(&ok(&mut c, "get lease node-a -o json", "")).unwrap();
+    assert_eq!(one["spec"]["renewTimeMs"], 2500);
+    assert_eq!(
+        ok(&mut c, "delete lease node-a", ""),
+        "lease/node-a deleted\n"
+    );
+    assert!(ctl(&mut c, "get lease node-a", "").is_err());
+}
+
 #[test]
 fn delete_and_audit_record_actor_and_reason() {
     let mut c = InProcess::default();
