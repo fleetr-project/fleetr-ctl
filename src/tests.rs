@@ -401,8 +401,8 @@ fn outcome_unknown_tells_the_user_to_re_read() {
     assert!(msg.contains("re-read"), "{msg}");
 }
 
-/// Evaluate `text` under the real path of a file that exists on disk, with the
-/// current directory set to its folder, as `fleetr ctl apply -f m.k` does.
+/// Evaluate `text` under the real path of a file that exists on disk, as
+/// `fleetr ctl apply -f m.k` does. The current directory is not changed.
 fn eval_real_file(text: &str) -> Result<Vec<serde_json::Value>, Error> {
     // One folder per call: tests run in parallel.
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -429,5 +429,27 @@ fn real_path_manifest_reports_type_errors() {
     let msg = err.to_string();
     assert!(msg.contains("m.k:1"), "error names the real file: {msg}");
     assert!(!msg.contains("no objects"), "{msg}");
+    assert!(!msg.contains("fleetr-virtual"), "{msg}");
+}
+
+#[test]
+fn real_path_schema_file_in_cwd_does_not_shadow_the_generated_schema() {
+    // Only test that changes the process working directory; the lock keeps it so.
+    static CWD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CWD.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("fleetr-ctl-schema-cwd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("fleetr.k"), "# not the generated schema\n").unwrap();
+    let old = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&dir).unwrap();
+    let res = kcl::eval("m.k", SHOP, &["env=prod".to_string()]);
+    // A manifest that is itself called fleetr.k must not collide with the schema.
+    let same = kcl::eval("fleetr.k", SHOP, &["env=prod".to_string()]);
+    let res2 = kcl::eval("m.k", "x = Deployment {metadata.name = 5}\n", &[]);
+    std::env::set_current_dir(old).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(res.unwrap().len(), 2);
+    assert_eq!(same.unwrap().len(), 2);
+    let msg = res2.unwrap_err().to_string();
     assert!(!msg.contains("fleetr-virtual"), "{msg}");
 }
