@@ -30,11 +30,16 @@ pub fn eval(filename: &str, code: &str, defines: &[String]) -> Result<Vec<Value>
     // evaluator exists on disk it is resolved as a real file and the supplied
     // text is not evaluated, giving an empty result. Evaluate under a name that
     // cannot exist and put the real name back into error locations.
-    let virtual_name = format!(
-        "{VIRTUAL_DIR}/{}",
-        filename.rsplit('/').next().unwrap_or("")
-    );
-    let relabel = |msg: String| msg.replace(&virtual_name, filename).trim().to_string();
+    let virtual_name = format!("{VIRTUAL_DIR}/manifest.k");
+    // The schema file name is not given to the evaluator either: a `fleetr.k`
+    // in the working directory would otherwise replace the generated schema.
+    let virtual_schema = format!("{VIRTUAL_DIR}/{SCHEMA_FILE}");
+    let relabel = |msg: String| {
+        msg.replace(&virtual_name, filename)
+            .replace(&virtual_schema, SCHEMA_FILE)
+            .trim()
+            .to_string()
+    };
     let mut args = Vec::new();
     for d in defines {
         let (name, value) = d
@@ -46,7 +51,7 @@ pub fn eval(filename: &str, code: &str, defines: &[String]) -> Result<Vec<Value>
         });
     }
     let exec = ExecProgramArgs {
-        k_filename_list: vec![SCHEMA_FILE.to_string(), virtual_name.clone()],
+        k_filename_list: vec![virtual_schema.clone(), virtual_name.clone()],
         k_code_list: vec![fleetr_schema::generate(), code.to_string()],
         args,
         disable_none: true,
