@@ -400,3 +400,34 @@ fn outcome_unknown_tells_the_user_to_re_read() {
     assert!(msg.contains("outcome unknown"), "{msg}");
     assert!(msg.contains("re-read"), "{msg}");
 }
+
+/// Evaluate `text` under the real path of a file that exists on disk, with the
+/// current directory set to its folder, as `fleetr ctl apply -f m.k` does.
+fn eval_real_file(text: &str) -> Result<Vec<serde_json::Value>, Error> {
+    // One folder per call: tests run in parallel.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("fleetr-ctl-real-path-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.k");
+    std::fs::write(&path, text).unwrap();
+    let on_disk = std::fs::read_to_string(&path).unwrap();
+    let res = kcl::eval(path.to_str().unwrap(), &on_disk, &["env=prod".to_string()]);
+    std::fs::remove_dir_all(&dir).ok();
+    res
+}
+
+#[test]
+fn real_path_manifest_is_evaluated_like_a_virtual_one() {
+    let objs = eval_real_file(SHOP).unwrap();
+    assert_eq!(objs.len(), 2, "{objs:?}");
+}
+
+#[test]
+fn real_path_manifest_reports_type_errors() {
+    let err = eval_real_file("x = Deployment {metadata.name = 5}\n").unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("m.k:1"), "error names the real file: {msg}");
+    assert!(!msg.contains("no objects"), "{msg}");
+    assert!(!msg.contains("fleetr-virtual"), "{msg}");
+}

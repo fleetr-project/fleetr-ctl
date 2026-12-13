@@ -11,6 +11,9 @@ use serde_json::Value;
 /// Name of the generated schema file inside the evaluated package.
 const SCHEMA_FILE: &str = "fleetr.k";
 
+/// Directory part of the name the evaluator sees; never exists on disk.
+const VIRTUAL_DIR: &str = "/fleetr-virtual-manifest";
+
 /// Evaluate `code` (named `filename` in error locations) together with the
 /// generated `fleetr.k`, whose schemas are in scope without an import.
 /// `defines` are `NAME=VALUE` pairs readable with `option("NAME")`.
@@ -23,6 +26,15 @@ const SCHEMA_FILE: &str = "fleetr.k";
 // (`import fleetr`), since the embedded loader resolves imports from disk; add
 // an on-disk package once manifests span several files.
 pub fn eval(filename: &str, code: &str, defines: &[String]) -> Result<Vec<Value>, Error> {
+    // hypothesis (verified by the `real_path` tests): when the name given to the
+    // evaluator exists on disk it is resolved as a real file and the supplied
+    // text is not evaluated, giving an empty result. Evaluate under a name that
+    // cannot exist and put the real name back into error locations.
+    let virtual_name = format!(
+        "{VIRTUAL_DIR}/{}",
+        filename.rsplit('/').next().unwrap_or("")
+    );
+    let relabel = |msg: String| msg.replace(&virtual_name, filename).trim().to_string();
     let mut args = Vec::new();
     for d in defines {
         let (name, value) = d
@@ -34,7 +46,7 @@ pub fn eval(filename: &str, code: &str, defines: &[String]) -> Result<Vec<Value>
         });
     }
     let exec = ExecProgramArgs {
-        k_filename_list: vec![SCHEMA_FILE.to_string(), filename.to_string()],
+        k_filename_list: vec![SCHEMA_FILE.to_string(), virtual_name.clone()],
         k_code_list: vec![fleetr_schema::generate(), code.to_string()],
         args,
         disable_none: true,
@@ -43,10 +55,8 @@ pub fn eval(filename: &str, code: &str, defines: &[String]) -> Result<Vec<Value>
     // A type error comes back as `Err`, a failed `check:` as `Ok` with a message;
     // both are failures.
     let result = match API::default().exec_program(&exec) {
-        Err(e) => return Err(Error::Manifest(format!("{e:#}").trim().to_string())),
-        Ok(r) if !r.err_message.is_empty() => {
-            return Err(Error::Manifest(r.err_message.trim().to_string()))
-        }
+        Err(e) => return Err(Error::Manifest(relabel(format!("{e:#}")))),
+        Ok(r) if !r.err_message.is_empty() => return Err(Error::Manifest(relabel(r.err_message))),
         Ok(r) => r,
     };
     let top: Value = serde_json::from_str(&result.json_result)
