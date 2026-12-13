@@ -1,6 +1,6 @@
 use super::*;
 use clap::{CommandFactory, Parser};
-use fleetr_api::types::{Deployment, PodPhase};
+use fleetr_api::types::{Deployment, Pod, PodPhase};
 
 const DEPLOY: &str = r#"{"kind":"Deployment","metadata":{"name":"web"},
   "spec":{"replicas":2,"selector":{"app":"web"},
@@ -178,6 +178,34 @@ fn logs_need_an_existing_pod() {
             PodPhase::Pending
         )
     );
+}
+
+const BARE_POD: &str = r#"{"kind":"Pod","metadata":{"name":"p"},"spec":{"containers":[{"name":"a","image":"oci:/i"}]}}"#;
+
+#[test]
+fn reapply_keeps_bound_node() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", BARE_POD);
+    // The scheduler binds the Pod.
+    let mut p: Pod = c.api.get("p", None).unwrap();
+    p.spec.node_name = Some("n1".into());
+    c.api.update(p, Audit::new("sched", None)).unwrap();
+    let rev = c.api.current_revision();
+
+    assert_eq!(ok(&mut c, "apply -f m", BARE_POD), "pod/p unchanged\n");
+    assert_eq!(
+        c.api.current_revision(),
+        rev,
+        "unchanged apply must not write"
+    );
+    let p: Pod = c.api.get("p", None).unwrap();
+    assert_eq!(p.spec.node_name.as_deref(), Some("n1"));
+
+    // A manifest that names a node still overwrites the binding.
+    let other = BARE_POD.replace(r#""spec":{"#, r#""spec":{"nodeName":"n2","#);
+    assert_eq!(ok(&mut c, "apply -f m", &other), "pod/p configured\n");
+    let p: Pod = c.api.get("p", None).unwrap();
+    assert_eq!(p.spec.node_name.as_deref(), Some("n2"));
 }
 
 /// `examples/shop.k` from the integration repo (keep the copy in sync).
