@@ -73,7 +73,7 @@ pub fn eval(filename: &str, code: &str, defines: &[String]) -> Result<Vec<Value>
             "KCL manifest has no objects with a kind".to_string(),
         ));
     }
-    // `db` plus `all = [db, api]` names the same object twice.
+    // `db` plus `items = [db, api]` names the same object twice.
     let mut unique: Vec<Value> = Vec::new();
     for o in objs {
         if !unique.contains(&o) {

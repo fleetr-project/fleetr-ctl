@@ -305,6 +305,47 @@ fn apply_kcl_rejects_a_list_that_is_partly_manifests() {
     assert!(out.contains("deployment/api created"), "{out}");
 }
 
+/// SHOP with both Deployments private, so only a list can reach them.
+fn shop_private() -> String {
+    SHOP.replace("\ndb = Deployment", "\n_db = Deployment")
+        .replace("\napi = Deployment", "\n_api = Deployment")
+        .replace("db.metadata.name", "_db.metadata.name")
+}
+
+#[test]
+fn apply_kcl_applies_objects_reachable_only_through_a_top_level_list() {
+    let mut c = InProcess::default();
+    let m = shop_private() + "\nitems = [_db, _api]\n";
+    let out = ok(&mut c, "apply -f m.k", &m);
+    assert_eq!(out, "deployment/db created\ndeployment/api created\n");
+    assert_eq!(c.api.current_revision(), 2, "both objects must be written");
+}
+
+#[test]
+fn apply_kcl_applies_an_object_named_twice_only_once() {
+    let mut c = InProcess::default();
+    // `db` and `api` are top-level objects and are listed again in `items`.
+    let m = SHOP.to_string() + "\nitems = [db, api]\n";
+    let out = ok(&mut c, "apply -f m.k", &m);
+    assert_eq!(out.matches("deployment/db created").count(), 1, "{out}");
+    assert_eq!(out.matches("deployment/api created").count(), 1, "{out}");
+    // A duplicate would be applied a second time and reported as unchanged.
+    assert_eq!(out.lines().count(), 2, "{out}");
+    assert_eq!(c.api.current_revision(), 2, "no duplicate write");
+}
+
+#[test]
+fn apply_kcl_drops_none_instead_of_sending_null() {
+    let mut c = InProcess::default();
+    // `env` is a plain map in the API types: a `null` would be rejected.
+    let m = SHOP.replace(
+        "readiness = {tcp.port = 5432}",
+        "readiness = {tcp.port = 5432}\n                env = None",
+    );
+    let out = ok(&mut c, "apply -f m.k", &m);
+    assert!(out.contains("deployment/db created"), "{out}");
+}
+
 #[test]
 fn apply_kcl_without_objects_is_an_error() {
     let mut c = InProcess::default();
