@@ -289,6 +289,31 @@ fn apply_kcl_output_is_still_validated_by_the_server() {
 }
 
 #[test]
+fn apply_kcl_rejects_a_list_that_is_partly_manifests() {
+    let mut c = InProcess::default();
+    let bad = SHOP.replace("\napi = Deployment", "\n_api = Deployment")
+        + "\nitems = [_api, {name = \"oops\"}]\n";
+    let err = ctl(&mut c, "apply -f m.k", &bad).unwrap_err().to_string();
+    assert!(err.contains("`items`"), "{err}");
+    assert!(err.contains("item 1"), "{err}");
+    assert_eq!(c.api.current_revision(), 0, "nothing may be written");
+
+    // A fully-kinded list and a helper list without any `kind` stay fine.
+    let good = SHOP.replace("\napi = Deployment", "\n_api = Deployment")
+        + "\nitems = [_api]\nhelper = [{name = \"x\"}, 1]\n";
+    let out = ok(&mut c, "apply -f m.k", &good);
+    assert!(out.contains("deployment/api created"), "{out}");
+}
+
+#[test]
+fn apply_kcl_without_objects_is_an_error() {
+    let mut c = InProcess::default();
+    let err = ctl(&mut c, "apply -f m.k", "_x = 1\nhelper = {a = 1}\n").unwrap_err();
+    assert!(err.to_string().contains("no objects"), "{err}");
+    assert_eq!(c.api.current_revision(), 0);
+}
+
+#[test]
 fn apply_rejects_bad_defines() {
     let mut c = InProcess::default();
     let err = ctl(&mut c, "apply -f m.k -D env", SHOP).unwrap_err();

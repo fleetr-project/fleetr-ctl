@@ -16,7 +16,9 @@ const SCHEMA_FILE: &str = "fleetr.k";
 /// `defines` are `NAME=VALUE` pairs readable with `option("NAME")`.
 ///
 /// Every top-level value that is an object with a `kind`, or a list of such
-/// objects, is returned; other top-level values (helpers) are ignored.
+/// objects, is returned; other top-level values (helpers) are ignored. A list
+/// with some but not all items having a `kind`, or a manifest yielding no
+/// objects, is an error.
 // shortcut: fleetr.k joins the manifest's package instead of being importable
 // (`import fleetr`), since the embedded loader resolves imports from disk; add
 // an on-disk package once manifests span several files.
@@ -50,14 +52,26 @@ pub fn eval(filename: &str, code: &str, defines: &[String]) -> Result<Vec<Value>
     let top: Value = serde_json::from_str(&result.json_result)
         .map_err(|e| Error::Manifest(format!("KCL produced unreadable JSON: {e}")))?;
     let mut objs = Vec::new();
-    for v in top.as_object().into_iter().flat_map(|o| o.values()) {
+    for (key, v) in top.as_object().into_iter().flatten() {
         match v {
             Value::Object(o) if o.contains_key("kind") => objs.push(v.clone()),
-            Value::Array(items) if items.iter().all(|i| i.get("kind").is_some()) => {
+            // A list with any `kind` is a list of manifests: every item needs one,
+            // otherwise part of it would be dropped silently.
+            Value::Array(items) if items.iter().any(|i| i.get("kind").is_some()) => {
+                if let Some(idx) = items.iter().position(|i| i.get("kind").is_none()) {
+                    return Err(Error::Manifest(format!(
+                        "top-level list `{key}`: item {idx} has no `kind`, but other items do"
+                    )));
+                }
                 objs.extend(items.iter().cloned())
             }
             _ => {}
         }
+    }
+    if objs.is_empty() {
+        return Err(Error::Manifest(
+            "KCL manifest has no objects with a kind".to_string(),
+        ));
     }
     // `db` plus `all = [db, api]` names the same object twice.
     let mut unique: Vec<Value> = Vec::new();
