@@ -82,6 +82,12 @@ pub enum Error {
     Api(ApiError),
     /// The manifest (or a file read) is unusable.
     Manifest(String),
+    /// A write failed after earlier objects of the same `apply` were written.
+    Partial {
+        /// The result lines of the objects already written.
+        written: String,
+        cause: Box<Error>,
+    },
 }
 
 impl From<ApiError> for Error {
@@ -94,6 +100,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Manifest(m) => write!(f, "manifest: {m}"),
+            Error::Partial { written, cause } => write!(f, "{written}{cause}"),
             Error::Api(e) => match e {
                 ApiError::NotFound => write!(f, "not found"),
                 ApiError::AlreadyExists => write!(f, "already exists"),
@@ -201,7 +208,9 @@ pub fn run(
 
 /// Create missing objects, update changed ones (keeping their server-set status).
 fn apply(client: &mut dyn Client, items: Vec<Value>, audit: Audit) -> Result<String, Error> {
-    // Parse everything first so a bad object later in the file writes nothing.
+    // Only parse errors are atomic: they are found before the first write. A later write
+    // can still be rejected by the server (validation, conflict), so earlier objects may
+    // already be written; that case is reported through `Error::Partial`.
     let mut objs = Vec::new();
     for mut obj in items {
         let kind = match obj.as_object_mut().and_then(|o| o.remove("kind")) {
@@ -215,7 +224,29 @@ fn apply(client: &mut dyn Client, items: Vec<Value>, audit: Audit) -> Result<Str
         objs.push((kind, client::normalize(kind, obj)?));
     }
     let mut out = String::new();
-    for (kind, mut obj) in objs {
+    for (kind, obj) in objs {
+        match apply_one(client, kind, obj, &audit) {
+            Ok(line) => out += &line,
+            Err(e) if out.is_empty() => return Err(e),
+            Err(e) => {
+                return Err(Error::Partial {
+                    written: out,
+                    cause: Box::new(e),
+                })
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Write one object; returns its result line.
+fn apply_one(
+    client: &mut dyn Client,
+    kind: Kind,
+    mut obj: Value,
+    audit: &Audit,
+) -> Result<String, Error> {
+    {
         let name = obj["metadata"]["name"]
             .as_str()
             .unwrap_or_default()
@@ -246,9 +277,8 @@ fn apply(client: &mut dyn Client, items: Vec<Value>, audit: Audit) -> Result<Str
                 }
             }
         };
-        out += &format!("{}/{name} {verb}\n", kind_name(kind));
+        Ok(format!("{}/{name} {verb}\n", kind_name(kind)))
     }
-    Ok(out)
 }
 
 fn pretty(v: &Value) -> String {
