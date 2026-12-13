@@ -96,6 +96,19 @@ fn bad_manifests_write_nothing() {
 }
 
 #[test]
+fn partial_apply_reports_written_objects() {
+    let mut c = InProcess::default();
+    let bad = DEPLOY
+        .replace("\"web\"},", "\"web2\"},")
+        .replace("\"replicas\":2", "\"replicas\":-1");
+    let arr = format!("[{DEPLOY}, {bad}]");
+    let msg = ctl(&mut c, "apply -f m", &arr).unwrap_err().to_string();
+    assert!(msg.starts_with("deployment/web created\n"), "{msg}");
+    assert!(msg.contains("spec.replicas"), "{msg}");
+    assert_eq!(c.api.current_revision(), 1, "the first object is written");
+}
+
+#[test]
 fn get_table_json_and_time_travel() {
     let mut c = InProcess::default();
     ok(&mut c, "apply -f m", DEPLOY);
@@ -265,7 +278,14 @@ fn apply_kcl_output_is_still_validated_by_the_server() {
     // Well-typed KCL, but an empty image is a fleetr-api validation error.
     let bad = SHOP.replace("\"oci:/var/lib/fleetr/images/db\"", "\"\"");
     let err = ctl(&mut c, "apply -f m.k", &bad).unwrap_err();
-    assert!(matches!(err, Error::Api(ApiError::Invalid(_))), "{err}");
+    // `api` sorts before `db` and was already written, so the error is a `Partial`.
+    match &err {
+        Error::Partial { written, cause } => {
+            assert_eq!(written, "deployment/api created\n");
+            assert!(matches!(**cause, Error::Api(ApiError::Invalid(_))), "{err}");
+        }
+        other => panic!("expected a partial apply, got {other}"),
+    }
 }
 
 #[test]
