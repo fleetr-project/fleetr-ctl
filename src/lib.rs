@@ -228,6 +228,11 @@ fn apply(client: &mut dyn Client, items: Vec<Value>, audit: Audit) -> Result<Str
             Err(e) => return Err(e),
             Ok(existing) => {
                 obj["status"] = existing["status"].clone();
+                // The scheduler binds a Pod by setting spec.nodeName; a manifest that leaves
+                // it unset must not unbind the Pod. A manifest naming a node overwrites it.
+                if kind == Kind::Pod && obj["spec"]["nodeName"].is_null() {
+                    obj["spec"]["nodeName"] = existing["spec"]["nodeName"].clone();
+                }
                 // A manifest without a resourceVersion overwrites the latest version.
                 if obj["metadata"]["resourceVersion"] == 0 {
                     obj["metadata"]["resourceVersion"] =
