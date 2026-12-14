@@ -259,7 +259,13 @@ fn delete_and_audit_record_actor_and_reason() {
 fn audit_exclude_reason_filters_table_and_json_and_composes() {
     let mut c = InProcess::default();
     ok(&mut c, "--as alice apply -f m --reason launch", DEPLOY);
-    for reason in [Some("lease"), Some("heartbeat"), None] {
+    for reason in [
+        Some("lease"),
+        Some("heartbeat"),
+        None,
+        Some("release"),
+        Some("lease-renew"),
+    ] {
         let mut d: Deployment = c.api.get("web", None).unwrap();
         d.status.ready_replicas += 1;
         c.api.update(d, Audit::new("agent-a", reason)).unwrap();
@@ -271,12 +277,14 @@ fn audit_exclude_reason_filters_table_and_json_and_composes() {
     );
 
     let all = ok(&mut c, "audit", "");
-    assert_eq!(all.lines().count(), 1 + 5);
+    assert_eq!(all.lines().count(), 1 + 7);
     assert_eq!(ok(&mut c, "audit --exclude-reason nomatch", ""), all);
 
     let t = ok(&mut c, "audit --exclude-reason lease", "");
-    assert!(!t.contains("lease") && t.contains("heartbeat") && t.contains("launch"));
-    assert_eq!(t.lines().count(), 1 + 4);
+    // Exact match only: "release" and "lease-renew" stay, and a prefix hides nothing.
+    assert!(t.contains("release") && t.contains("lease-renew") && t.contains("heartbeat"));
+    assert_eq!(t.lines().count(), 1 + 6);
+    assert_eq!(ok(&mut c, "audit --exclude-reason leas", ""), all);
 
     let j: Value = serde_json::from_str(&ok(
         &mut c,
@@ -292,7 +300,13 @@ fn audit_exclude_reason_filters_table_and_json_and_composes() {
         .collect();
     assert_eq!(
         reasons,
-        vec![json!("launch"), Value::Null, json!("cleanup")]
+        vec![
+            json!("launch"),
+            Value::Null,
+            json!("release"),
+            json!("lease-renew"),
+            json!("cleanup")
+        ]
     );
 }
 
