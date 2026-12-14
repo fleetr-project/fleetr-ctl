@@ -848,3 +848,173 @@ fn scale_surfaces_a_concurrent_write_as_conflict() {
     let d: Deployment = r.0.api.get("web", None).unwrap();
     assert_eq!(d.spec.replicas, 9, "our write did not land");
 }
+
+fn audit_rows(c: &mut InProcess) -> usize {
+    ok(c, "audit", "").lines().count() - 1
+}
+
+#[test]
+fn dry_run_on_a_fresh_manifest_reports_creates_and_writes_nothing() {
+    let mut c = InProcess::default();
+    let out = ok(&mut c, "apply -f m --dry-run", DEPLOY);
+    assert_eq!(out, "deployment/web would be created\n");
+    assert_eq!(c.api.current_revision(), 0, "no revision consumed");
+    assert_eq!(audit_rows(&mut c), 0, "no audit row");
+    assert!(c.api.get::<Deployment>("web", None).is_err());
+}
+
+#[test]
+fn dry_run_shows_the_exact_diff_and_leaves_the_object_untouched() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", DEPLOY);
+    let rev = c.api.current_revision();
+    let rows = audit_rows(&mut c);
+    let changed = DEPLOY
+        .replace("\"replicas\":2", "\"replicas\":5")
+        .replace("oci:/img", "oci:/img2")
+        .replace(
+            r#""name":"web"}"#,
+            r#""name":"web","labels":{"tier":"front"}}"#,
+        );
+    let out = ok(&mut c, "apply -f m --dry-run", &changed);
+    let lines: Vec<_> = out.lines().collect();
+    assert_eq!(lines[0], "deployment/web would be updated", "{out}");
+    assert!(lines.contains(&"  spec.replicas: 2 -> 5"), "{out}");
+    assert!(out.contains("metadata.labels.tier"), "{out}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("spec.template.spec.containers")),
+        "{out}"
+    );
+    // Paths are sorted and server-owned fields never show up.
+    let paths: Vec<_> = lines[1..]
+        .iter()
+        .map(|l| l.trim().split(':').next().unwrap())
+        .collect();
+    let mut sorted = paths.clone();
+    sorted.sort();
+    assert_eq!(paths, sorted, "{out}");
+    assert!(
+        !out.contains("status") && !out.contains("resourceVersion"),
+        "{out}"
+    );
+
+    assert_eq!(c.api.current_revision(), rev);
+    assert_eq!(audit_rows(&mut c), rows);
+    let d: Deployment = c.api.get("web", None).unwrap();
+    assert_eq!(d.spec.replicas, 2, "stored object untouched");
+    // The same manifest really applied is the change the dry run described.
+    assert_eq!(
+        ok(&mut c, "apply -f m", &changed),
+        "deployment/web configured\n"
+    );
+}
+
+#[test]
+fn dry_run_of_an_unchanged_manifest_reports_unchanged_even_with_server_status() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", DEPLOY);
+    let mut d: Deployment = c.api.get("web", None).unwrap();
+    d.status.ready_replicas = 2;
+    c.api.update(d, Audit::new("ctrl", None)).unwrap();
+    assert_eq!(
+        ok(&mut c, "apply -f m --dry-run", DEPLOY),
+        "deployment/web unchanged\n"
+    );
+}
+
+#[test]
+fn dry_run_with_an_invalid_object_errors_like_apply_and_writes_nothing() {
+    let mut c = InProcess::default();
+    let bad = DEPLOY.replace("\"replicas\":2", "\"replicas\":-1");
+    let arr = format!(r#"[{}, {}]"#, DEPLOY.replace("web", "good"), bad);
+    let dry = ctl(&mut c, "apply -f m --dry-run", &arr)
+        .unwrap_err()
+        .to_string();
+    let real = ctl(&mut c, "apply -f m", &bad).unwrap_err().to_string();
+    assert_eq!(dry, real);
+    assert!(
+        dry.starts_with("invalid: ") && dry.contains("spec.replicas"),
+        "{dry}"
+    );
+    assert_eq!(c.api.current_revision(), 0);
+    // Parse errors are identical too.
+    let unknown = DEPLOY.replace(r#""replicas""#, r#""replica":1,"replicas""#);
+    assert_eq!(
+        ctl(&mut c, "apply -f m --dry-run", &unknown)
+            .unwrap_err()
+            .to_string(),
+        ctl(&mut c, "apply -f m", &unknown).unwrap_err().to_string()
+    );
+}
+
+#[test]
+fn dry_run_reports_a_stale_resource_version_as_a_conflict() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", DEPLOY);
+    ok(
+        &mut c,
+        "apply -f m",
+        &DEPLOY.replace("\"replicas\":2", "\"replicas\":3"),
+    );
+    let stale = DEPLOY.replace(r#""name":"web""#, r#""name":"web","resourceVersion":1"#);
+    let dry = ctl(&mut c, "apply -f m --dry-run", &stale)
+        .unwrap_err()
+        .to_string();
+    let real = ctl(&mut c, "apply -f m", &stale).unwrap_err().to_string();
+    assert_eq!(dry, real);
+    assert!(dry.starts_with("conflict"), "{dry}");
+}
+
+#[test]
+fn dry_run_json_shape_is_pinned() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", DEPLOY);
+    let both = format!(
+        "[{}, {}]",
+        DEPLOY.replace("\"replicas\":2", "\"replicas\":5"),
+        DEPLOY.replace("web", "api")
+    );
+    let out = ok(&mut c, "-o json apply -f m --dry-run", &both);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v,
+        json!([
+            {"kind": "deployment", "name": "web", "action": "update",
+             "changes": [{"path": "spec.replicas", "old": 2, "new": 5}]},
+            {"kind": "deployment", "name": "api", "action": "create", "changes": []},
+        ])
+    );
+}
+
+#[test]
+fn dry_run_works_for_kcl_manifests_with_defines_and_rejects_defines_on_json() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m.k", SHOP);
+    let out = ok(&mut c, "apply -f m.k -D env=prod --dry-run", SHOP);
+    assert_eq!(
+        out.lines().next(),
+        Some("deployment/api would be updated"),
+        "{out}"
+    );
+    assert!(out.contains("  spec.replicas: 1 -> 3"), "{out}");
+    assert!(out.contains("deployment/db unchanged"), "{out}");
+    let err = ctl(&mut c, "apply -f m --dry-run -D a=b", DEPLOY).unwrap_err();
+    assert!(matches!(err, Error::Manifest(_)));
+}
+
+#[test]
+fn dry_run_sees_an_object_named_twice_like_apply_does() {
+    let mut c = InProcess::default();
+    let twice = format!(
+        "[{DEPLOY}, {}]",
+        DEPLOY.replace("\"replicas\":2", "\"replicas\":4")
+    );
+    let out = ok(&mut c, "apply -f m --dry-run", &twice);
+    assert!(
+        out.starts_with("deployment/web would be created\ndeployment/web would be updated\n  spec.replicas: 2 -> 4"),
+        "{out}"
+    );
+    assert_eq!(c.api.current_revision(), 0);
+}

@@ -49,6 +49,10 @@ pub enum Command {
         /// Why (recorded in the audit log).
         #[arg(long)]
         reason: Option<String>,
+        /// Show what would be created, updated or left unchanged, with a field-level diff
+        /// for updates, and write nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Show one object, or all objects of a kind.
     Get {
@@ -288,6 +292,7 @@ pub fn run(
             ref file,
             ref define,
             ref reason,
+            dry_run,
         } => {
             let text = read_file(file).map_err(|e| Error::Manifest(format!("{file}: {e}")))?;
             let items = if file.ends_with(".k") {
@@ -302,6 +307,9 @@ pub fn run(
                     obj => vec![obj],
                 }
             };
+            if dry_run {
+                return plan_apply(client, items, cli.output);
+            }
             apply(client, items, audit(reason.clone()))
         }
         Command::Get {
@@ -462,18 +470,7 @@ fn apply(client: &mut dyn Client, items: Vec<Value>, audit: Audit) -> Result<Str
     // Only parse errors are atomic: they are found before the first write. A later write
     // can still be rejected by the server (validation, conflict), so earlier objects may
     // already be written; that case is reported through `Error::Partial`.
-    let mut objs = Vec::new();
-    for mut obj in items {
-        let kind = match obj.as_object_mut().and_then(|o| o.remove("kind")) {
-            Some(Value::String(k)) => parse_kind(&k).map_err(Error::Manifest)?,
-            _ => {
-                return Err(Error::Manifest(
-                    "every object needs a string \"kind\"".into(),
-                ))
-            }
-        };
-        objs.push((kind, client::normalize(kind, obj)?));
-    }
+    let objs = parse_objects(items)?;
     let mut out = String::new();
     for (kind, obj) in objs {
         match apply_one(client, kind, obj, &audit) {
@@ -488,6 +485,42 @@ fn apply(client: &mut dyn Client, items: Vec<Value>, audit: Audit) -> Result<Str
         }
     }
     Ok(out)
+}
+
+/// Split each manifest object into its kind and the normalized object (shared by `apply`
+/// and `apply --dry-run`, so both reject the same manifests the same way).
+fn parse_objects(items: Vec<Value>) -> Result<Vec<(Kind, Value)>, Error> {
+    let mut objs = Vec::new();
+    for mut obj in items {
+        let kind = match obj.as_object_mut().and_then(|o| o.remove("kind")) {
+            Some(Value::String(k)) => parse_kind(&k).map_err(Error::Manifest)?,
+            _ => {
+                return Err(Error::Manifest(
+                    "every object needs a string \"kind\"".into(),
+                ))
+            }
+        };
+        objs.push((kind, client::normalize(kind, obj)?));
+    }
+    Ok(objs)
+}
+
+/// Carry server-owned state of `existing` into the manifest object `obj`, so applying an
+/// unchanged manifest is a no-op.
+fn merge_existing(kind: Kind, obj: &mut Value, existing: &Value) {
+    // Kinds without a status (Lease) have none to keep.
+    if let Some(status) = existing.get("status") {
+        obj["status"] = status.clone();
+    }
+    // The scheduler binds a Pod by setting spec.nodeName; a manifest that leaves
+    // it unset must not unbind the Pod. A manifest naming a node overwrites it.
+    if kind == Kind::Pod && obj["spec"]["nodeName"].is_null() {
+        obj["spec"]["nodeName"] = existing["spec"]["nodeName"].clone();
+    }
+    // A manifest without a resourceVersion overwrites the latest version.
+    if obj["metadata"]["resourceVersion"] == 0 {
+        obj["metadata"]["resourceVersion"] = existing["metadata"]["resourceVersion"].clone();
+    }
 }
 
 /// Write one object; returns its result line.
@@ -509,20 +542,7 @@ fn apply_one(
             }
             Err(e) => return Err(e),
             Ok(existing) => {
-                // Kinds without a status (Lease) have none to keep.
-                if let Some(status) = existing.get("status") {
-                    obj["status"] = status.clone();
-                }
-                // The scheduler binds a Pod by setting spec.nodeName; a manifest that leaves
-                // it unset must not unbind the Pod. A manifest naming a node overwrites it.
-                if kind == Kind::Pod && obj["spec"]["nodeName"].is_null() {
-                    obj["spec"]["nodeName"] = existing["spec"]["nodeName"].clone();
-                }
-                // A manifest without a resourceVersion overwrites the latest version.
-                if obj["metadata"]["resourceVersion"] == 0 {
-                    obj["metadata"]["resourceVersion"] =
-                        existing["metadata"]["resourceVersion"].clone();
-                }
+                merge_existing(kind, &mut obj, &existing);
                 if obj == existing {
                     "unchanged"
                 } else {
@@ -533,6 +553,132 @@ fn apply_one(
         };
         Ok(format!("{}/{name} {verb}\n", kind_name(kind)))
     }
+}
+
+/// One field-level difference between the stored object and the manifest's.
+#[derive(Debug, PartialEq)]
+struct Change {
+    path: String,
+    old: Option<Value>,
+    new: Option<Value>,
+}
+
+/// Field-level diff, paths dotted and sorted (objects are walked key by key; arrays and
+/// scalars are compared whole).
+// shortcut: a map key that itself contains '.' makes the path ambiguous; switch to
+// JSON-pointer escaping if such keys (e.g. label keys) turn up in diffs.
+fn diff(path: &str, old: Option<&Value>, new: Option<&Value>, out: &mut Vec<Change>) {
+    match (old, new) {
+        (Some(Value::Object(a)), Some(Value::Object(b))) => {
+            let keys: std::collections::BTreeSet<_> = a.keys().chain(b.keys()).collect();
+            for k in keys {
+                let p = if path.is_empty() {
+                    k.to_string()
+                } else {
+                    format!("{path}.{k}")
+                };
+                diff(&p, a.get(k), b.get(k), out);
+            }
+        }
+        (a, b) if a == b => {}
+        (a, b) => out.push(Change {
+            path: path.to_string(),
+            old: a.cloned(),
+            new: b.cloned(),
+        }),
+    }
+}
+
+/// `apply --dry-run`: what `apply` would do, computed from reads only. Nothing is written,
+/// so no revision is consumed and no audit row is added.
+fn plan_apply(client: &mut dyn Client, items: Vec<Value>, output: Output) -> Result<String, Error> {
+    let objs = parse_objects(items)?;
+    // Validate everything first: a real apply rejects an invalid object at its write, and a
+    // dry run must not report success for a manifest the server would refuse.
+    for (kind, obj) in &objs {
+        client::validate(*kind, obj)?;
+    }
+    // Objects named twice behave as in a real apply: the later one sees the earlier one.
+    let mut planned: std::collections::BTreeMap<(String, String), Value> = Default::default();
+    let mut rows = Vec::new();
+    for (kind, mut obj) in objs {
+        let name = obj["metadata"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let key = (kind_name(kind), name.clone());
+        let existing = match planned.get(&key) {
+            Some(v) => Some(v.clone()),
+            None => match client.get(kind, &name, None) {
+                Ok(v) => Some(v),
+                Err(Error::Api(ApiError::NotFound)) => None,
+                Err(e) => return Err(e),
+            },
+        };
+        let (action, changes) = match existing {
+            None => ("create", Vec::new()),
+            Some(existing) => {
+                merge_existing(kind, &mut obj, &existing);
+                // Same outcome as the write: a stale resourceVersion is a conflict.
+                if obj["metadata"]["resourceVersion"] != existing["metadata"]["resourceVersion"] {
+                    return Err(Error::Api(ApiError::Conflict {
+                        actual: existing["metadata"]["resourceVersion"]
+                            .as_u64()
+                            .unwrap_or_default(),
+                    }));
+                }
+                let mut changes = Vec::new();
+                diff("", Some(&existing), Some(&obj), &mut changes);
+                (
+                    if changes.is_empty() {
+                        "unchanged"
+                    } else {
+                        "update"
+                    },
+                    changes,
+                )
+            }
+        };
+        planned.insert(key, obj);
+        rows.push((kind, name, action, changes));
+    }
+    Ok(match output {
+        Output::Json => pretty(&Value::Array(
+            rows.iter()
+                .map(|(kind, name, action, changes)| {
+                    json!({
+                        "kind": kind_name(*kind),
+                        "name": name,
+                        "action": action,
+                        "changes": changes.iter().map(|c| json!({
+                            "path": c.path, "old": c.old, "new": c.new,
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect(),
+        )),
+        Output::Table => {
+            let mut out = String::new();
+            for (kind, name, action, changes) in &rows {
+                let what = match *action {
+                    "create" => "would be created",
+                    "update" => "would be updated",
+                    _ => "unchanged",
+                };
+                out += &format!("{}/{name} {what}\n", kind_name(*kind));
+                for c in changes {
+                    let show = |v: &Value| v.to_string();
+                    out += &match (&c.old, &c.new) {
+                        (Some(a), Some(b)) => format!("  {}: {} -> {}\n", c.path, show(a), show(b)),
+                        (None, Some(b)) => format!("  {}: (added) {}\n", c.path, show(b)),
+                        (Some(a), None) => format!("  {}: {} (removed)\n", c.path, show(a)),
+                        (None, None) => continue,
+                    };
+                }
+            }
+            out
+        }
+    })
 }
 
 fn pretty(v: &Value) -> String {
