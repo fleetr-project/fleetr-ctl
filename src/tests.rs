@@ -673,3 +673,178 @@ fn at_time_surfaces_compaction_unchanged() {
     assert_eq!(by_time, by_rev);
     assert!(by_time.contains("compacted"), "{by_time}");
 }
+
+const NODE: &str = r#"{"kind":"Node","metadata":{"name":"a"},
+  "spec":{"capacity":{"cpuMillis":1000,"memoryBytes":1048576}}}"#;
+
+fn events(c: &mut InProcess) -> Value {
+    serde_json::from_str(&ok(c, "audit -o json", "")).unwrap()
+}
+
+#[test]
+fn scale_changes_only_replicas_and_keeps_status() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", DEPLOY);
+    let mut d: Deployment = c.api.get("web", None).unwrap();
+    d.status.ready_replicas = 2;
+    c.api.update(d, Audit::new("ctrl", None)).unwrap();
+    let before: Value =
+        serde_json::from_str(&ok(&mut c, "get deployment web -o json", "")).unwrap();
+
+    assert_eq!(
+        ok(
+            &mut c,
+            "scale deployment/web --replicas 5 --as al --reason burst",
+            ""
+        ),
+        "deployment/web scaled to 5\n"
+    );
+    let mut after: Value =
+        serde_json::from_str(&ok(&mut c, "get deployment web -o json", "")).unwrap();
+    assert_eq!(after["spec"]["replicas"], 5);
+    assert_eq!(after["status"]["readyReplicas"], 2);
+    // Everything except replicas and the new resourceVersion is byte-identical.
+    after["spec"]["replicas"] = before["spec"]["replicas"].clone();
+    after["metadata"]["resourceVersion"] = before["metadata"]["resourceVersion"].clone();
+    assert_eq!(after, before);
+
+    // Scale to zero, in the two-word form.
+    assert_eq!(
+        ok(&mut c, "scale deployment web --replicas 0", ""),
+        "deployment/web scaled to 0\n"
+    );
+    let d: Deployment = c.api.get("web", None).unwrap();
+    assert_eq!((d.spec.replicas, d.status.ready_replicas), (0, 2));
+
+    let ev = events(&mut c);
+    let last = &ev[ev.as_array().unwrap().len() - 2];
+    assert_eq!(
+        (last["actor"].as_str(), last["reason"].as_str()),
+        (Some("al"), Some("burst"))
+    );
+    let last = ev.as_array().unwrap().last().unwrap();
+    assert_eq!(last["reason"], "scale", "default reason");
+}
+
+#[test]
+fn scale_to_current_count_writes_nothing() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", DEPLOY);
+    let rev = c.api.current_revision();
+    assert_eq!(
+        ok(&mut c, "scale deployment/web --replicas 2", ""),
+        "deployment/web unchanged\n"
+    );
+    assert_eq!(c.api.current_revision(), rev);
+}
+
+#[test]
+fn scale_rejects_bad_targets_and_writes_nothing() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", DEPLOY);
+    ok(&mut c, "apply -f m", NODE);
+    let rev = c.api.current_revision();
+    for (args, want) in [
+        ("scale node/a --replicas 1", "only deployments"),
+        ("scale pod x --replicas 1", "only deployments"),
+        ("scale deployment/web --replicas -1", "negative"),
+        ("scale deployment --replicas 1", "expected"),
+        ("scale deployment/web extra --replicas 1", "expected"),
+        ("scale deployment/ --replicas 1", "empty"),
+        ("scale widget/web --replicas 1", "unknown kind"),
+    ] {
+        let err = ctl(&mut c, args, "").unwrap_err().to_string();
+        assert!(err.contains(want), "{args}: {err}");
+    }
+    let err = ctl(&mut c, "scale deployment/nope --replicas 1", "").unwrap_err();
+    assert!(matches!(err, Error::Api(ApiError::NotFound)), "{err:?}");
+    assert_eq!(c.api.current_revision(), rev);
+}
+
+#[test]
+fn cordon_and_uncordon_flip_unschedulable_and_noop_when_repeated() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", NODE);
+    let rev = c.api.current_revision();
+
+    assert_eq!(ok(&mut c, "uncordon a", ""), "node/a unchanged\n");
+    assert_eq!(
+        c.api.current_revision(),
+        rev,
+        "uncordon of a schedulable node writes nothing"
+    );
+
+    assert_eq!(
+        ok(&mut c, "cordon a --as al --reason maint", ""),
+        "node/a cordoned\n"
+    );
+    let n: fleetr_api::types::Node = c.api.get("a", None).unwrap();
+    assert!(n.spec.unschedulable);
+    let rev = c.api.current_revision();
+    assert_eq!(ok(&mut c, "cordon a", ""), "node/a unchanged\n");
+    assert_eq!(c.api.current_revision(), rev);
+
+    assert_eq!(ok(&mut c, "uncordon a", ""), "node/a uncordoned\n");
+    let n: fleetr_api::types::Node = c.api.get("a", None).unwrap();
+    assert!(!n.spec.unschedulable);
+    assert_eq!(n.spec.capacity.cpu_millis, 1000, "other fields untouched");
+
+    let ev = events(&mut c);
+    let ev = ev.as_array().unwrap();
+    assert_eq!(
+        (ev[1]["actor"].as_str(), ev[1]["reason"].as_str()),
+        (Some("al"), Some("maint"))
+    );
+    assert_eq!(ev[2]["reason"], "uncordon", "default reason");
+
+    let err = ctl(&mut c, "cordon missing", "").unwrap_err();
+    assert!(matches!(err, Error::Api(ApiError::NotFound)), "{err:?}");
+}
+
+/// A client whose `get` returns a stale snapshot: the update must surface `Conflict`
+/// instead of silently retrying.
+#[test]
+fn scale_surfaces_a_concurrent_write_as_conflict() {
+    struct Racy(InProcess);
+    impl Client for Racy {
+        fn get(&self, k: Kind, n: &str, at: Option<u64>) -> Result<Value, Error> {
+            self.0.get(k, n, at)
+        }
+        fn list(&self, k: Kind, at: Option<u64>) -> Result<Vec<Value>, Error> {
+            self.0.list(k, at)
+        }
+        fn create(&mut self, k: Kind, o: Value, a: Audit) -> Result<Value, Error> {
+            self.0.create(k, o, a)
+        }
+        fn update(&mut self, k: Kind, o: Value, a: Audit) -> Result<Value, Error> {
+            // Someone else writes between our read and our write.
+            let mut other = o.clone();
+            other["spec"]["replicas"] = json!(9);
+            self.0.update(k, other, Audit::new("other", None))?;
+            self.0.update(k, o, a)
+        }
+        fn delete(&mut self, k: Kind, n: &str, a: Audit) -> Result<u64, Error> {
+            self.0.delete(k, n, a)
+        }
+        fn revision_at_time(&self, ms: u64) -> Result<u64, Error> {
+            self.0.revision_at_time(ms)
+        }
+        fn audit(&self, f: Option<u64>) -> Result<Vec<Event>, Error> {
+            self.0.audit(f)
+        }
+        fn logs(&self, p: &str) -> Result<String, Error> {
+            self.0.logs(p)
+        }
+    }
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", DEPLOY);
+    let mut r = Racy(c);
+    let cli = Cli::try_parse_from(["ctl", "scale", "deployment/web", "--replicas", "3"]).unwrap();
+    let err = run(cli, &mut r, &mut |_| unreachable!()).unwrap_err();
+    assert!(
+        matches!(err, Error::Api(ApiError::Conflict { actual: 2 })),
+        "{err:?}"
+    );
+    let d: Deployment = r.0.api.get("web", None).unwrap();
+    assert_eq!(d.spec.replicas, 9, "our write did not land");
+}
