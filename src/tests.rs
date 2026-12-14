@@ -560,3 +560,110 @@ fn real_path_schema_file_in_cwd_does_not_shadow_the_generated_schema() {
     let msg = res2.unwrap_err().to_string();
     assert!(!msg.contains("fleetr-virtual"), "{msg}");
 }
+
+/// Deployment `web` written at 1000 ms (replicas 2) and again at 2000 ms (replicas 5).
+fn timed() -> InProcess {
+    let mut c = InProcess::default();
+    c.api.set_time(1000);
+    ok(&mut c, "apply -f m", DEPLOY);
+    c.api.set_time(2000);
+    ok(&mut c, "apply -f m", &DEPLOY.replace(":2,", ":5,"));
+    c
+}
+
+#[test]
+fn at_time_matches_at_rev_for_get_list_and_json() {
+    let mut c = timed();
+    for (time, rev) in [("1500", 1), ("2000", 2), ("2500", 2)] {
+        for cmd in [
+            "get deployment web",
+            "get deployment",
+            "-o json get deployment web",
+        ] {
+            let by_time = ok(&mut c, &format!("{cmd} --at-time {time}"), "");
+            let by_rev = ok(&mut c, &format!("{cmd} --at-rev {rev}"), "");
+            assert_eq!(by_time, by_rev, "{cmd} at {time}");
+        }
+    }
+    assert!(ok(&mut c, "get deployment web --at-time 1500", "").contains("2         0      1"));
+    assert!(ok(&mut c, "get deployment web --at-time 2000", "").contains("5         0      2"));
+    // Before the first write nothing existed.
+    assert_eq!(
+        ctl(&mut c, "get deployment web --at-time 999", "")
+            .unwrap_err()
+            .to_string(),
+        "not found"
+    );
+    assert_eq!(
+        ok(&mut c, "get deployment --at-time 999", ""),
+        "NAME  REPLICAS  READY  REV\n"
+    );
+}
+
+#[test]
+fn at_time_rfc3339_forms_agree_with_epoch_ms() {
+    let mut c = timed();
+    // 1970-01-01T00:00:01.500Z == 1500 ms; the same instant with an offset.
+    for t in [
+        "1970-01-01T00:00:01.500Z",
+        "1970-01-01T09:00:01.5+09:00",
+        "1969-12-31T19:00:01.500-05:00",
+    ] {
+        assert_eq!(parse_time(t), Ok(1500), "{t}");
+        assert!(ok(&mut c, &format!("get deployment web --at-time {t}"), "")
+            .contains("2         0      1"));
+    }
+    // Known fixed point: 2026-12-14T03:00:00+09:00 == 2026-12-13T18:00:00Z.
+    assert_eq!(parse_time("2026-12-13T18:00:00Z"), Ok(1_797_184_800_000));
+    assert_eq!(
+        parse_time("2026-12-14T03:00:00+09:00"),
+        Ok(1_797_184_800_000)
+    );
+    assert_eq!(parse_time("1797184800000"), Ok(1_797_184_800_000));
+    // Leap day and non-leap century.
+    assert_eq!(parse_time("2024-02-29T00:00:00Z"), Ok(1_709_164_800_000));
+    assert!(parse_time("2100-02-29T00:00:00Z").is_err());
+}
+
+#[test]
+fn at_time_rejects_bad_input_before_touching_the_client() {
+    let mut c = timed();
+    let rev = c.api.current_revision();
+    for bad in [
+        "2026-12-14T03:00:00",
+        "2026-12-14",
+        "yesterday",
+        "-5m",
+        "2026-13-01T00:00:00Z",
+        "2026-12-14T24:00:00Z",
+        "2026-12-14T03:00:00+9:00",
+        "",
+    ] {
+        let flag = format!("--at-time={bad}");
+        let args = ["ctl", "get", "deployment", flag.as_str()];
+        let err = Cli::try_parse_from(args).unwrap_err().to_string();
+        assert!(
+            err.contains("RFC 3339") && err.contains("epoch milliseconds"),
+            "{bad}: {err}"
+        );
+    }
+    let msg = ctl(&mut c, "get deployment web --at-time 1 --at-rev 1", "")
+        .unwrap_err()
+        .to_string();
+    assert!(msg.contains("cannot be used with"), "{msg}");
+    assert_eq!(c.api.current_revision(), rev);
+}
+
+#[test]
+fn at_time_surfaces_compaction_unchanged() {
+    let mut c = timed();
+    c.api.compact(2).unwrap();
+    let by_rev = ctl(&mut c, "get deployment web --at-rev 1", "")
+        .unwrap_err()
+        .to_string();
+    let by_time = ctl(&mut c, "get deployment web --at-time 1500", "")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(by_time, by_rev);
+    assert!(by_time.contains("compacted"), "{by_time}");
+}

@@ -16,6 +16,8 @@ pub trait Client {
     /// Replace; `metadata.resourceVersion` must match the stored object.
     fn update(&mut self, kind: Kind, obj: Value, audit: Audit) -> Result<Value, Error>;
     fn delete(&mut self, kind: Kind, name: &str, audit: Audit) -> Result<u64, Error>;
+    /// The revision that was current at wall-clock time `at_ms` (epoch milliseconds).
+    fn revision_at_time(&self, at_ms: u64) -> Result<u64, Error>;
     /// Every write after `from` (from the oldest retained revision when `None`).
     fn audit(&self, from: Option<u64>) -> Result<Vec<Event>, Error>;
     fn logs(&self, pod: &str) -> Result<String, Error>;
@@ -94,6 +96,10 @@ impl Client for InProcess {
 
     fn delete(&mut self, kind: Kind, name: &str, audit: Audit) -> Result<u64, Error> {
         by_kind!(kind, T => Ok(self.api.delete::<T>(name, None, audit)?))
+    }
+
+    fn revision_at_time(&self, at_ms: u64) -> Result<u64, Error> {
+        Ok(self.api.revision_at_time(at_ms)?)
     }
 
     fn audit(&self, from: Option<u64>) -> Result<Vec<Event>, Error> {
