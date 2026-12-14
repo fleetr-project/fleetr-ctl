@@ -177,6 +177,58 @@ fn lease_apply_and_get_round_trip() {
     assert!(ctl(&mut c, "get lease node-a", "").is_err());
 }
 
+const VOLUME: &str = r#"{"kind":"Volume","metadata":{"name":"data"},
+  "spec":{"sizeBytes":1048576,"accessMode":"ReadWriteMany"}}"#;
+const CLAIM: &str = r#"{"kind":"VolumeClaim","metadata":{"name":"data-claim"},
+  "spec":{"sizeBytes":4096,"accessMode":"ReadWriteOnce","volumeName":"data"}}"#;
+
+#[test]
+fn volume_and_claim_apply_get_delete_round_trip() {
+    let mut c = InProcess::default();
+    assert_eq!(ok(&mut c, "apply -f m", VOLUME), "volume/data created\n");
+    assert_eq!(ok(&mut c, "apply -f m", VOLUME), "volume/data unchanged\n");
+    assert_eq!(
+        ok(&mut c, "apply -f m", CLAIM),
+        "volumeclaim/data-claim created\n"
+    );
+    let v: fleetr_api::types::Volume = c.api.get("data", None).unwrap();
+    assert_eq!(v.spec.size_bytes, 1048576);
+    assert_eq!(v.spec.replicas, 3);
+    let q: fleetr_api::types::VolumeClaim = c.api.get("data-claim", None).unwrap();
+    assert_eq!(q.spec.volume_name.as_deref(), Some("data"));
+
+    assert_eq!(
+        ok(&mut c, "get volumes", ""),
+        "NAME  SIZE-BYTES  REPLICAS  ACCESS-MODE    REV\n\
+         data  1048576     3         ReadWriteMany  1\n"
+    );
+    assert_eq!(
+        ok(&mut c, "get pvc", ""),
+        "NAME        SIZE-BYTES  ACCESS-MODE    VOLUME  REV\n\
+         data-claim  4096        ReadWriteOnce  data    2\n"
+    );
+    let one: Value = serde_json::from_str(&ok(&mut c, "get volume data -o json", "")).unwrap();
+    assert_eq!(one["spec"]["accessMode"], "ReadWriteMany");
+
+    // An in-place update goes through the same kind routing.
+    assert_eq!(
+        ok(&mut c, "apply -f m", &VOLUME.replace("1048576", "2097152")),
+        "volume/data configured\n"
+    );
+    assert_eq!(
+        ok(&mut c, "delete volume data", ""),
+        "volume/data deleted\n"
+    );
+    assert_eq!(
+        ok(&mut c, "delete volumeclaim data-claim", ""),
+        "volumeclaim/data-claim deleted\n"
+    );
+    assert!(ctl(&mut c, "get volume data", "").is_err());
+    assert!(ctl(&mut c, "get volumeclaim data-claim", "").is_err());
+    // A bad field is rejected by the kind's own type.
+    assert!(ctl(&mut c, "apply -f m", &VOLUME.replace("sizeBytes", "size")).is_err());
+}
+
 #[test]
 fn delete_and_audit_record_actor_and_reason() {
     let mut c = InProcess::default();
