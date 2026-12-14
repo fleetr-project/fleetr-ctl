@@ -71,6 +71,30 @@ pub enum Command {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// Set a Deployment's replica count (`scale deployment/web --replicas 3`; the
+    /// `deployment web` form works too). Only Deployments can be scaled; 0 is allowed.
+    Scale {
+        /// `deployment/<name>`, or the kind alone when the name follows.
+        target: String,
+        /// The name, when `target` is only the kind.
+        name: Option<String>,
+        #[arg(long, allow_negative_numbers = true)]
+        replicas: i64,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Stop new Pods from being scheduled onto a node (running Pods are not evicted).
+    Cordon {
+        node: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Allow scheduling onto a node again.
+    Uncordon {
+        node: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
     /// Show a Pod's container output.
     Logs { pod: String },
     /// Show who changed what and why.
@@ -310,6 +334,68 @@ pub fn run(
             client.delete(kind, name, audit(reason.clone()))?;
             Ok(format!("{}/{name} deleted\n", kind_name(kind)))
         }
+        Command::Scale {
+            ref target,
+            ref name,
+            replicas,
+            ref reason,
+        } => {
+            let (kind, name) = scale_target(target, name.as_deref())?;
+            if kind != Kind::Deployment {
+                return Err(Error::Manifest(format!(
+                    "cannot scale {}: only deployments can be scaled",
+                    kind_name(kind)
+                )));
+            }
+            if replicas < 0 {
+                return Err(Error::Manifest(format!(
+                    "--replicas must not be negative (got {replicas})"
+                )));
+            }
+            let reason = reason.clone().unwrap_or_else(|| "scale".into());
+            let changed = mutate_field(
+                client,
+                kind,
+                &name,
+                "/spec/replicas",
+                json!(replicas),
+                audit(Some(reason)),
+            )?;
+            Ok(if changed {
+                format!("deployment/{name} scaled to {replicas}\n")
+            } else {
+                format!("deployment/{name} unchanged\n")
+            })
+        }
+        Command::Cordon {
+            ref node,
+            ref reason,
+        }
+        | Command::Uncordon {
+            ref node,
+            ref reason,
+        } => {
+            let cordon = matches!(cli.command, Command::Cordon { .. });
+            let (verb, past) = if cordon {
+                ("cordon", "cordoned")
+            } else {
+                ("uncordon", "uncordoned")
+            };
+            let reason = reason.clone().unwrap_or_else(|| verb.into());
+            let changed = mutate_field(
+                client,
+                Kind::Node,
+                node,
+                "/spec/unschedulable",
+                json!(cordon),
+                audit(Some(reason)),
+            )?;
+            Ok(if changed {
+                format!("node/{node} {past}\n")
+            } else {
+                format!("node/{node} unchanged\n")
+            })
+        }
         Command::Logs { ref pod } => client.logs(pod),
         Command::Audit {
             from_rev,
@@ -329,6 +415,46 @@ pub fn run(
             })
         }
     }
+}
+
+/// `deployment/web` or (`deployment`, `web`) -> (kind, name).
+fn scale_target(target: &str, name: Option<&str>) -> Result<(Kind, String), Error> {
+    let (kind, name) = match (target.split_once('/'), name) {
+        (Some((k, n)), None) => (k, n),
+        (None, Some(n)) => (target, n),
+        _ => {
+            return Err(Error::Manifest(
+                "expected `deployment/<name>` or `deployment <name>`".into(),
+            ))
+        }
+    };
+    if name.is_empty() {
+        return Err(Error::Manifest("the object name is empty".into()));
+    }
+    Ok((parse_kind(kind).map_err(Error::Manifest)?, name.to_string()))
+}
+
+/// Read-modify-write of one field. The object keeps its `resourceVersion`, so a concurrent
+/// write surfaces as `Conflict` (no silent retry). Returns false, writing nothing, when the
+/// field already has the value.
+fn mutate_field(
+    client: &mut dyn Client,
+    kind: Kind,
+    name: &str,
+    pointer: &str,
+    value: Value,
+    audit: Audit,
+) -> Result<bool, Error> {
+    let mut obj = client.get(kind, name, None)?;
+    let field = obj
+        .pointer_mut(pointer)
+        .ok_or_else(|| Error::Manifest(format!("{}/{name} has no {pointer}", kind_name(kind))))?;
+    if *field == value {
+        return Ok(false);
+    }
+    *field = value;
+    client.update(kind, obj, audit)?;
+    Ok(true)
 }
 
 /// Create missing objects, update changed ones (keeping their server-set status).
