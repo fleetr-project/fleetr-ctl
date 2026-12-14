@@ -143,8 +143,10 @@ pub fn parse_kind(s: &str) -> Result<Kind, String> {
         "pod" | "pods" | "po" => Ok(Kind::Pod),
         "deployment" | "deployments" | "deploy" => Ok(Kind::Deployment),
         "lease" | "leases" => Ok(Kind::Lease),
+        "volume" | "volumes" | "vol" => Ok(Kind::Volume),
+        "volumeclaim" | "volumeclaims" | "pvc" => Ok(Kind::VolumeClaim),
         _ => Err(format!(
-            "unknown kind {s:?} (expected node, pod, deployment or lease)"
+            "unknown kind {s:?} (expected node, pod, deployment, lease, volume or volumeclaim)"
         )),
     }
 }
@@ -326,6 +328,20 @@ fn object_table(kind: Kind, objs: &[Value]) -> String {
         Kind::Lease => &[
             ("NAME", "/metadata/name"),
             ("RENEW-TIME-MS", "/spec/renewTimeMs"),
+        ],
+        Kind::Volume => &[
+            ("NAME", "/metadata/name"),
+            ("SIZE-BYTES", "/spec/sizeBytes"),
+            ("REPLICAS", "/spec/replicas"),
+            ("ACCESS-MODE", "/spec/accessMode"),
+            ("REV", "/metadata/resourceVersion"),
+        ],
+        Kind::VolumeClaim => &[
+            ("NAME", "/metadata/name"),
+            ("SIZE-BYTES", "/spec/sizeBytes"),
+            ("ACCESS-MODE", "/spec/accessMode"),
+            ("VOLUME", "/spec/volumeName"),
+            ("REV", "/metadata/resourceVersion"),
         ],
     };
     let rows = objs
