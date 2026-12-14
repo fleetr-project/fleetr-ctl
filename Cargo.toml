@@ -11,5 +11,6 @@ serde = "1.0.230"
 serde_json = "1.0.157"
 fleetr-api = { git = "https://github.com/fleetr-project/fleetr-api", branch = "main" }
 fleetr-schema = { git = "https://github.com/fleetr-project/fleetr-schema", branch = "main" }
-# Pinned by rev (docs/poc-kcl.md in the integration repo); never track a branch.
-kcl-lang = { git = "https://github.com/kcl-lang/lib", rev = "46021c51888b6089f8bc78821f03c3888b0b8edf" }
+# Pinned by tag (docs/poc-kcl.md in the integration repo); never track a branch.
+# Depend on kcl-api directly: its former wrapper crate lives in a ~3 GB repository.
+kcl-api = { git = "https://github.com/kcl-lang/kcl", version = "0.13.3", tag = "v0.13.3" }
