@@ -74,6 +74,9 @@ pub enum Command {
         /// Only writes after this revision.
         #[arg(long)]
         from_rev: Option<u64>,
+        /// Hide events whose reason is exactly this (repeatable), e.g. `lease`.
+        #[arg(long = "exclude-reason", value_name = "REASON")]
+        exclude_reason: Vec<String>,
     },
 }
 
@@ -203,8 +206,18 @@ pub fn run(
             Ok(format!("{}/{name} deleted\n", kind_name(kind)))
         }
         Command::Logs { ref pod } => client.logs(pod),
-        Command::Audit { from_rev } => {
-            let events = client.audit(from_rev)?;
+        Command::Audit {
+            from_rev,
+            ref exclude_reason,
+        } => {
+            let mut events = client.audit(from_rev)?;
+            // Client-side filter; the API does not need to change for this.
+            events.retain(|e| {
+                e.audit
+                    .reason
+                    .as_deref()
+                    .is_none_or(|r| !exclude_reason.iter().any(|x| x == r))
+            });
             Ok(match cli.output {
                 Output::Json => pretty(&Value::Array(events.iter().map(event_json).collect())),
                 Output::Table => audit_table(&events),

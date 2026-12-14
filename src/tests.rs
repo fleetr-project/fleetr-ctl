@@ -256,6 +256,47 @@ fn delete_and_audit_record_actor_and_reason() {
 }
 
 #[test]
+fn audit_exclude_reason_filters_table_and_json_and_composes() {
+    let mut c = InProcess::default();
+    ok(&mut c, "--as alice apply -f m --reason launch", DEPLOY);
+    for reason in [Some("lease"), Some("heartbeat"), None] {
+        let mut d: Deployment = c.api.get("web", None).unwrap();
+        d.status.ready_replicas += 1;
+        c.api.update(d, Audit::new("agent-a", reason)).unwrap();
+    }
+    ok(
+        &mut c,
+        "delete deployment web --as bob --reason cleanup",
+        "",
+    );
+
+    let all = ok(&mut c, "audit", "");
+    assert_eq!(all.lines().count(), 1 + 5);
+    assert_eq!(ok(&mut c, "audit --exclude-reason nomatch", ""), all);
+
+    let t = ok(&mut c, "audit --exclude-reason lease", "");
+    assert!(!t.contains("lease") && t.contains("heartbeat") && t.contains("launch"));
+    assert_eq!(t.lines().count(), 1 + 4);
+
+    let j: Value = serde_json::from_str(&ok(
+        &mut c,
+        "audit --exclude-reason lease --exclude-reason heartbeat -o json",
+        "",
+    ))
+    .unwrap();
+    let reasons: Vec<_> = j
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["reason"].clone())
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![json!("launch"), Value::Null, json!("cleanup")]
+    );
+}
+
+#[test]
 fn logs_need_an_existing_pod() {
     let mut c = InProcess::default();
     assert_eq!(
