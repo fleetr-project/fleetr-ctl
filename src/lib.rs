@@ -165,9 +165,9 @@ const TIME_FORMATS: &str = "expected RFC 3339 with an explicit offset (e.g. 2026
 /// guessed).
 pub fn parse_time(s: &str) -> Result<u64, String> {
     if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
-        return s
-            .parse()
-            .map_err(|_| format!("invalid time {s:?}: epoch milliseconds out of range"));
+        return s.parse().map_err(|_| {
+            format!("invalid time {s:?}: epoch milliseconds out of range; {TIME_FORMATS}")
+        });
     }
     parse_rfc3339(s).ok_or_else(|| format!("invalid time {s:?}: {TIME_FORMATS}"))
 }

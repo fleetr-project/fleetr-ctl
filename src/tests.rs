@@ -623,6 +623,7 @@ fn at_time_rfc3339_forms_agree_with_epoch_ms() {
     // Leap day and non-leap century.
     assert_eq!(parse_time("2024-02-29T00:00:00Z"), Ok(1_709_164_800_000));
     assert!(parse_time("2100-02-29T00:00:00Z").is_err());
+    assert_eq!(parse_time("2000-02-29T00:00:00Z"), Ok(951_782_400_000));
 }
 
 #[test]
@@ -637,6 +638,11 @@ fn at_time_rejects_bad_input_before_touching_the_client() {
         "2026-13-01T00:00:00Z",
         "2026-12-14T24:00:00Z",
         "2026-12-14T03:00:00+9:00",
+        "2026-12-14T03:00:00+24:00",
+        "2026-12-14T03:00:00+09:60",
+        "2026-12-00T00:00:00Z",
+        "1970-01-01T00:00:01.Z",
+        "18446744073709551616",
         "",
     ] {
         let flag = format!("--at-time={bad}");
