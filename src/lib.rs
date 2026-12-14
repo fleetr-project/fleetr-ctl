@@ -56,8 +56,12 @@ pub enum Command {
         kind: Kind,
         name: Option<String>,
         /// Read the state as of this revision (time travel).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "at_time")]
         at_rev: Option<u64>,
+        /// Read the state as of this wall-clock time: RFC 3339 (`2026-12-14T03:00:00Z`,
+        /// `...+09:00`) or epoch milliseconds.
+        #[arg(long, value_name = "TIME", value_parser = parse_time)]
+        at_time: Option<u64>,
     },
     /// Delete an object.
     Delete {
@@ -154,6 +158,96 @@ pub fn parse_kind(s: &str) -> Result<Kind, String> {
     }
 }
 
+const TIME_FORMATS: &str = "expected RFC 3339 with an explicit offset (e.g. 2026-12-14T03:00:00Z or 2026-12-14T12:00:00+09:00) or epoch milliseconds";
+
+/// `--at-time` value -> epoch milliseconds. A bare integer is epoch milliseconds; anything
+/// else must be RFC 3339 with `Z` or a numeric offset (naive datetimes are rejected, never
+/// guessed).
+pub fn parse_time(s: &str) -> Result<u64, String> {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        return s
+            .parse()
+            .map_err(|_| format!("invalid time {s:?}: epoch milliseconds out of range"));
+    }
+    parse_rfc3339(s).ok_or_else(|| format!("invalid time {s:?}: {TIME_FORMATS}"))
+}
+
+fn parse_rfc3339(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    let num = |from: usize, len: usize| -> Option<i64> {
+        let d = b.get(from..from + len)?;
+        d.iter()
+            .all(u8::is_ascii_digit)
+            .then(|| d.iter().fold(0i64, |a, c| a * 10 + i64::from(c - b'0')))
+    };
+    let sep = |i: usize, c: u8| b.get(i) == Some(&c);
+    if !(sep(4, b'-')
+        && sep(7, b'-')
+        && (sep(10, b'T') || sep(10, b't'))
+        && sep(13, b':')
+        && sep(16, b':'))
+    {
+        return None;
+    }
+    let (y, mo, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (h, mi, sec) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    let mut i = 19;
+    let mut millis = 0;
+    if sep(i, b'.') {
+        let start = i + 1;
+        let mut end = start;
+        while b.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        // Sub-millisecond digits are truncated.
+        for k in 0..3 {
+            millis = millis * 10
+                + b.get(start + k)
+                    .filter(|_| start + k < end)
+                    .map_or(0, |c| i64::from(c - b'0'));
+        }
+        i = end;
+    }
+    let offset_min = match b.get(i)? {
+        b'Z' | b'z' if i + 1 == b.len() => 0,
+        sign @ (b'+' | b'-') if i + 6 == b.len() && sep(i + 3, b':') => {
+            let (oh, om) = (num(i + 1, 2)?, num(i + 4, 2)?);
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let m = oh * 60 + om;
+            if *sign == b'+' {
+                m
+            } else {
+                -m
+            }
+        }
+        _ => return None,
+    };
+    let dim = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if d < 1 || d > dim || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    // Days since 1970-01-01 (Howard Hinnant's civil-from-days inverse).
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + h * 3600 + mi * 60 + sec - offset_min * 60;
+    u64::try_from(secs * 1000 + millis).ok()
+}
+
 fn kind_name(kind: Kind) -> String {
     format!("{kind:?}").to_ascii_lowercase()
 }
@@ -186,7 +280,18 @@ pub fn run(
             };
             apply(client, items, audit(reason.clone()))
         }
-        Command::Get { kind, name, at_rev } => {
+        Command::Get {
+            kind,
+            name,
+            at_rev,
+            at_time,
+        } => {
+            // The time is resolved to a revision first, so everything below (and the
+            // output) is identical to `--at-rev`; API errors are surfaced unchanged.
+            let at_rev = match at_time {
+                Some(ms) => Some(client.revision_at_time(ms)?),
+                None => at_rev,
+            };
             let objs = match &name {
                 Some(n) => vec![client.get(kind, n, at_rev)?],
                 None => client.list(kind, at_rev)?,
