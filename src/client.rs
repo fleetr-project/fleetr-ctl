@@ -68,6 +68,12 @@ pub fn normalize(kind: Kind, obj: Value) -> Result<Value, Error> {
     by_kind!(kind, T => Ok(to_value(&from_value::<T>(obj)?)))
 }
 
+/// Check `obj` against the resource's own validation rules, without writing anything.
+/// Reports the same `Invalid` error a write of that object would.
+pub fn validate(kind: Kind, obj: &Value) -> Result<(), Error> {
+    by_kind!(kind, T => from_value::<T>(obj.clone())?.validate().map_err(|e| Error::Api(fleetr_api::api::Error::Invalid(e))))
+}
+
 /// In-process server. `logs` stands in for the agent's per-Pod log segments.
 // shortcut: logs are a plain map until fleetr-agent#2 defines log segments; replace
 // with a reader over those segments then.
