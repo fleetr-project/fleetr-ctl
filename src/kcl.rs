@@ -5,7 +5,8 @@
 //! error out; no files are read here.
 
 use crate::Error;
-use kcl_lang::{Argument, ExecProgramArgs, API};
+use kcl_api::gpyrpc::{Argument, ExecProgramArgs};
+use kcl_api::service::service_impl::KclServiceImpl as API;
 use serde_json::Value;
 
 /// Name of the generated schema file inside the evaluated package.
