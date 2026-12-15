@@ -42,7 +42,7 @@ fn apply_creates_then_is_idempotent_then_updates_keeping_status() {
     // A controller sets status; a later apply must not wipe it.
     let mut d: Deployment = c.api.get("web", None).unwrap();
     d.status.ready_replicas = 2;
-    c.api.update(d, Audit::new("ctrl", None)).unwrap();
+    c.api.update_status(d, Audit::new("ctrl", None)).unwrap();
     assert_eq!(
         ok(&mut c, "apply -f m", DEPLOY),
         "deployment/web unchanged\n"
@@ -268,7 +268,9 @@ fn audit_exclude_reason_filters_table_and_json_and_composes() {
     ] {
         let mut d: Deployment = c.api.get("web", None).unwrap();
         d.status.ready_replicas += 1;
-        c.api.update(d, Audit::new("agent-a", reason)).unwrap();
+        c.api
+            .update_status(d, Audit::new("agent-a", reason))
+            .unwrap();
     }
     ok(
         &mut c,
@@ -338,9 +340,18 @@ fn reapply_keeps_bound_node() {
     let mut c = InProcess::default();
     ok(&mut c, "apply -f m", BARE_POD);
     // The scheduler binds the Pod.
-    let mut p: Pod = c.api.get("p", None).unwrap();
-    p.spec.node_name = Some("n1".into());
-    c.api.update(p, Audit::new("sched", None)).unwrap();
+    ok(&mut c, "apply -f m", NODE);
+    let p: Pod = c.api.get("p", None).unwrap();
+    let n: fleetr_api::types::Node = c.api.get("a", None).unwrap();
+    c.api
+        .bind(
+            "p",
+            p.metadata.resource_version,
+            "a",
+            n.metadata.resource_version,
+            Audit::new("sched", None),
+        )
+        .unwrap();
     let rev = c.api.current_revision();
 
     assert_eq!(ok(&mut c, "apply -f m", BARE_POD), "pod/p unchanged\n");
@@ -350,13 +361,18 @@ fn reapply_keeps_bound_node() {
         "unchanged apply must not write"
     );
     let p: Pod = c.api.get("p", None).unwrap();
-    assert_eq!(p.spec.node_name.as_deref(), Some("n1"));
+    assert_eq!(p.spec.node_name.as_deref(), Some("a"));
 
-    // A manifest that names a node still overwrites the binding.
+    // A manifest that names a different node is rejected (nodeName changes only by bind)
+    // and the error says so; the binding is untouched.
     let other = BARE_POD.replace(r#""spec":{"#, r#""spec":{"nodeName":"n2","#);
-    assert_eq!(ok(&mut c, "apply -f m", &other), "pod/p configured\n");
+    let err = ctl(&mut c, "apply -f m", &other).unwrap_err().to_string();
+    assert!(
+        err.contains("spec.nodeName") && err.contains("Immutable"),
+        "{err}"
+    );
     let p: Pod = c.api.get("p", None).unwrap();
-    assert_eq!(p.spec.node_name.as_deref(), Some("n2"));
+    assert_eq!(p.spec.node_name.as_deref(), Some("a"));
 }
 
 /// `examples/shop.k` from the integration repo (keep the copy in sync).
@@ -687,7 +703,7 @@ fn scale_changes_only_replicas_and_keeps_status() {
     ok(&mut c, "apply -f m", DEPLOY);
     let mut d: Deployment = c.api.get("web", None).unwrap();
     d.status.ready_replicas = 2;
-    c.api.update(d, Audit::new("ctrl", None)).unwrap();
+    c.api.update_status(d, Audit::new("ctrl", None)).unwrap();
     let before: Value =
         serde_json::from_str(&ok(&mut c, "get deployment web -o json", "")).unwrap();
 
@@ -917,7 +933,7 @@ fn dry_run_of_an_unchanged_manifest_reports_unchanged_even_with_server_status() 
     ok(&mut c, "apply -f m", DEPLOY);
     let mut d: Deployment = c.api.get("web", None).unwrap();
     d.status.ready_replicas = 2;
-    c.api.update(d, Audit::new("ctrl", None)).unwrap();
+    c.api.update_status(d, Audit::new("ctrl", None)).unwrap();
     assert_eq!(
         ok(&mut c, "apply -f m --dry-run", DEPLOY),
         "deployment/web unchanged\n"
@@ -1392,7 +1408,7 @@ fn history_of_web(c: &mut InProcess) {
     let mut d: Deployment = c.api.get("web", None).unwrap();
     d.status.ready_replicas = 3;
     c.api
-        .update(d, Audit::new("agent-a", Some("ready")))
+        .update_status(d, Audit::new("agent-a", Some("ready")))
         .unwrap();
 }
 
@@ -1456,7 +1472,7 @@ fn describe_caps_events_and_honours_the_overrides() {
         let mut d: Deployment = c.api.get("web", None).unwrap();
         d.status.ready_replicas = i;
         c.api
-            .update(d, Audit::new("agent-a", Some("tick")))
+            .update_status(d, Audit::new("agent-a", Some("tick")))
             .unwrap();
     }
     let out = ok(&mut c, "describe deployment web", "");
