@@ -33,6 +33,8 @@ pub struct Cli {
     pub actor: Option<String>,
     /// Named connection context from the config file (see `config`). Resolution is
     /// done by the caller with [`config::resolve`]; `run` does not read it.
+    // Until the `fleetr` binary calls `config::resolve` (companion Issue in
+    // fleetr-project/fleetr), `--context` and `--config` have no effect there.
     #[arg(long, global = true, value_name = "NAME")]
     pub context: Option<String>,
     /// Config file path (default: `$XDG_CONFIG_HOME/fleetr/config.toml`).

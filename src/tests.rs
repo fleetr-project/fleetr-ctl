@@ -1647,3 +1647,29 @@ fn connection_flags_parse_as_global_options() {
         "{help}"
     );
 }
+
+#[test]
+fn context_actor_reaches_the_audit_entry_through_run() {
+    use crate::config::{resolve, Flags};
+    use std::collections::BTreeMap;
+    let cfg = "current-context = \"lab\"\n[contexts.lab]\nserver = \"127.0.0.1:1=n1\"\nactor = \"labuser\"\n";
+    let run_apply = |flags: Flags| {
+        let settings = resolve(&flags, &BTreeMap::new(), Some(cfg)).unwrap();
+        let mut cli = Cli::try_parse_from(["ctl", "apply", "-f", "m"]).unwrap();
+        settings.apply_to(&mut cli);
+        let mut c = InProcess::default();
+        run(cli, &mut c, &mut |_: &str| Ok(DEPLOY.to_string())).unwrap();
+        ok(&mut c, "audit", "")
+    };
+    let who = run_apply(Flags::default());
+    assert!(
+        who.contains("labuser") && !who.contains("anonymous"),
+        "{who}"
+    );
+    // An explicit --as beats the context's actor.
+    let who = run_apply(Flags {
+        actor: Some("riya".into()),
+        ..Flags::default()
+    });
+    assert!(who.contains("riya") && !who.contains("labuser"), "{who}");
+}

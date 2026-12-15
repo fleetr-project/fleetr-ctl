@@ -11,11 +11,16 @@
 //! current-context = "lab"
 //!
 //! [contexts.lab]
-//! server = ["10.0.0.1:7000", "10.0.0.2:7000"]   # a single string works too
-//! creds = "/etc/fleetr/admin.pem"
-//! identity = "/etc/fleetr/ca.pem"
-//! actor = "riya"                                # default for `--as`
+//! # ADDR=IDENTITY, tried in order; a single string works too. IDENTITY is the
+//! # certificate identity the server must present.
+//! server = ["10.0.0.1:7000=node-1", "10.0.0.2:7000=node-2"]
+//! creds = "/etc/fleetr/creds"     # directory made by `fleetr pki init` (ca.der, <identity>.leaf)
+//! identity = "admin"              # certificate identity used to talk to the servers
+//! actor = "riya"                  # default for `--as`
 //! ```
+//!
+//! The meaning of each field is the one the `fleetr` binary gives `--server`,
+//! `--creds` and `--identity`. `identity` defaults to [`DEFAULT_IDENTITY`].
 //!
 //! Sans-IO: [`resolve`] is a pure function of the flags, an environment map and the
 //! config text. The `fleetr` binary supplies the real environment and reads the file
@@ -31,6 +36,9 @@ use std::path::PathBuf;
 /// The actor recorded in the audit log when none is configured.
 pub const DEFAULT_ACTOR: &str = "anonymous";
 
+/// The certificate identity used to talk to the servers when none is configured.
+pub const DEFAULT_IDENTITY: &str = "admin";
+
 /// Connection settings given on the command line. An unset field is `None` or empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Flags {
@@ -44,10 +52,12 @@ pub struct Flags {
 /// The effective connection settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
-    /// Server addresses; empty when nothing configured any.
+    /// Servers as `ADDR=IDENTITY`; empty when nothing configured any.
     pub server: Vec<String>,
+    /// Credentials directory (made by `fleetr pki init`); a path only.
     pub creds: Option<String>,
-    pub identity: Option<String>,
+    /// Certificate identity name; [`DEFAULT_IDENTITY`] when unset.
+    pub identity: String,
     pub actor: String,
     /// The context the file-level values came from, if any.
     pub context: Option<String>,
@@ -63,6 +73,9 @@ pub enum ConfigError {
         name: String,
         available: Vec<String>,
     },
+    /// A server entry is not `ADDR=IDENTITY` with a socket address; `source` says
+    /// whether it came from a flag, the environment or the config file.
+    BadServer { source: &'static str, value: String },
 }
 
 impl fmt::Display for ConfigError {
@@ -75,6 +88,11 @@ impl fmt::Display for ConfigError {
                     "config: unknown context `{name}` (no contexts are defined)"
                 )
             }
+            ConfigError::BadServer { source, value } => write!(
+                f,
+                "config: bad server `{value}` from {source}: expected ADDR=IDENTITY, \
+                 for example 127.0.0.1:7000=node-1"
+            ),
             ConfigError::UnknownContext { name, available } => write!(
                 f,
                 "config: unknown context `{name}` (available: {})",
@@ -135,6 +153,36 @@ fn env_var<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> 
     non_empty(env.get(key).map(String::as_str))
 }
 
+/// Split `ADDR=IDENTITY` (for example `127.0.0.1:7000=node-1`), validating that ADDR
+/// is a socket address and IDENTITY is non-empty. The same shape the binary's
+/// `--server` flag takes.
+pub fn parse_server(s: &str) -> Result<(std::net::SocketAddr, String), String> {
+    let (addr, name) = s.split_once('=').ok_or("expected ADDR=IDENTITY")?;
+    if name.trim().is_empty() {
+        return Err("empty IDENTITY".into());
+    }
+    let addr = addr.parse().map_err(|e| format!("bad address: {e}"))?;
+    Ok((addr, name.to_string()))
+}
+
+impl Settings {
+    /// The servers as parsed `(addr, identity)` pairs, in order. [`resolve`] has
+    /// already validated them, so this cannot fail for resolved settings.
+    pub fn servers(&self) -> Vec<(std::net::SocketAddr, String)> {
+        self.server
+            .iter()
+            .filter_map(|s| parse_server(s).ok())
+            .collect()
+    }
+
+    /// Put the resolved actor on `cli`, so `run` records it in the audit log. An
+    /// explicit `--as` was already folded into the actor by [`resolve`] when the
+    /// caller passed it in [`Flags`].
+    pub fn apply_to(&self, cli: &mut crate::Cli) {
+        cli.actor = Some(self.actor.clone());
+    }
+}
+
 /// Combine flags, environment and config text into the effective settings.
 /// `config` is `None` when there is no config file.
 pub fn resolve(
@@ -182,17 +230,24 @@ pub fn resolve(
                 .collect()
         })
         .unwrap_or_default();
-    let server = if !flags.server.is_empty() {
-        flags.server.clone()
+    let (server, server_source) = if !flags.server.is_empty() {
+        (flags.server.clone(), "flag")
     } else if !env_server.is_empty() {
-        env_server
+        (env_server, "environment")
     } else {
-        match ctx.and_then(|(_, c)| c.server.as_ref()) {
+        let v = match ctx.and_then(|(_, c)| c.server.as_ref()) {
             Some(OneOrMany::One(s)) => vec![s.clone()],
             Some(OneOrMany::Many(v)) => v.clone(),
             None => Vec::new(),
-        }
+        };
+        (v, "config file")
     };
+    for s in &server {
+        parse_server(s).map_err(|_| ConfigError::BadServer {
+            source: server_source,
+            value: s.clone(),
+        })?;
+    }
     let pick = |flag: &Option<String>, key: &str, from_ctx: Option<&String>| {
         non_empty(flag.as_deref())
             .or_else(|| env_var(env, key))
@@ -210,7 +265,8 @@ pub fn resolve(
             &flags.identity,
             "FLEETR_IDENTITY",
             ctx.and_then(|(_, c)| c.identity.as_ref()),
-        ),
+        )
+        .unwrap_or_else(|| DEFAULT_IDENTITY.to_string()),
         // No environment variable for the actor: it is an audit claim, so it should
         // be a deliberate flag or a per-context setting.
         actor: non_empty(flags.actor.as_deref())
@@ -240,14 +296,14 @@ mod tests {
 current-context = "lab"
 
 [contexts.lab]
-server = ["l1:1", "l2:2"]
-creds = "lab.pem"
-identity = "lab-ca.pem"
+server = ["127.0.0.1:1=n1", "127.0.0.1:2=n2"]
+creds = "lab-creds"
+identity = "lab-id"
 actor = "labuser"
 
 [contexts.prod]
-server = "p1:1"
-creds = "prod.pem"
+server = "127.0.0.1:3=n3"
+creds = "prod-creds"
 "#;
 
     #[test]
@@ -258,7 +314,7 @@ creds = "prod.pem"
             Settings {
                 server: vec![],
                 creds: None,
-                identity: None,
+                identity: "admin".into(),
                 actor: "anonymous".into(),
                 context: None
             }
@@ -268,21 +324,21 @@ creds = "prod.pem"
     #[test]
     fn env_only_operation_without_flags_or_file() {
         let e = env(&[
-            ("FLEETR_SERVER", "a:1, b:2"),
-            ("FLEETR_CREDS", "c.pem"),
-            ("FLEETR_IDENTITY", "ca.pem"),
+            ("FLEETR_SERVER", "127.0.0.1:1=a, 127.0.0.1:2=b"),
+            ("FLEETR_CREDS", "c-dir"),
+            ("FLEETR_IDENTITY", "ident"),
         ]);
         let s = resolve(&Flags::default(), &e, None).unwrap();
-        assert_eq!(s.server, ["a:1", "b:2"]);
-        assert_eq!(s.creds.as_deref(), Some("c.pem"));
-        assert_eq!(s.identity.as_deref(), Some("ca.pem"));
+        assert_eq!(s.server, ["127.0.0.1:1=a", "127.0.0.1:2=b"]);
+        assert_eq!(s.creds.as_deref(), Some("c-dir"));
+        assert_eq!(s.identity, "ident");
     }
 
     #[test]
     fn config_file_only_uses_current_context() {
         let s = resolve(&Flags::default(), &env(&[]), Some(CFG)).unwrap();
-        assert_eq!(s.server, ["l1:1", "l2:2"]);
-        assert_eq!(s.creds.as_deref(), Some("lab.pem"));
+        assert_eq!(s.server, ["127.0.0.1:1=n1", "127.0.0.1:2=n2"]);
+        assert_eq!(s.creds.as_deref(), Some("lab-creds"));
         assert_eq!(s.actor, "labuser");
         assert_eq!(s.context.as_deref(), Some("lab"));
     }
@@ -290,30 +346,36 @@ creds = "prod.pem"
     #[test]
     fn precedence_is_per_field_flag_then_env_then_config() {
         let flags = Flags {
-            creds: Some("flag.pem".into()),
+            creds: Some("flag-dir".into()),
             ..Flags::default()
         };
-        let e = env(&[("FLEETR_CREDS", "env.pem"), ("FLEETR_SERVER", "env:9")]);
+        let e = env(&[
+            ("FLEETR_CREDS", "env-dir"),
+            ("FLEETR_SERVER", "127.0.0.1:9=envn"),
+            ("FLEETR_IDENTITY", "env-id"),
+        ]);
         let s = resolve(&flags, &e, Some(CFG)).unwrap();
         assert_eq!(
             s.creds.as_deref(),
-            Some("flag.pem"),
+            Some("flag-dir"),
             "flag beats env and file"
         );
-        assert_eq!(s.server, ["env:9"], "env beats file");
-        assert_eq!(
-            s.identity.as_deref(),
-            Some("lab-ca.pem"),
-            "file fills the rest"
-        );
+        assert_eq!(s.server, ["127.0.0.1:9=envn"], "env beats file");
+        assert_eq!(s.identity, "env-id", "env beats file for identity too");
+        let s = resolve(&flags, &env(&[]), Some(CFG)).unwrap();
+        assert_eq!(s.identity, "lab-id", "file fills what flags and env leave");
 
         let flags = Flags {
-            server: vec!["flag:1".into()],
+            server: vec!["127.0.0.1:5=flagn".into()],
             ..Flags::default()
         };
         let s = resolve(&flags, &e, Some(CFG)).unwrap();
-        assert_eq!(s.server, ["flag:1"], "flag server beats env server");
-        assert_eq!(s.creds.as_deref(), Some("env.pem"));
+        assert_eq!(
+            s.server,
+            ["127.0.0.1:5=flagn"],
+            "flag server beats env server"
+        );
+        assert_eq!(s.creds.as_deref(), Some("env-dir"));
     }
 
     #[test]
@@ -324,14 +386,14 @@ creds = "prod.pem"
             Some(CFG),
         )
         .unwrap();
-        assert_eq!(s.server, ["p1:1"]);
+        assert_eq!(s.server, ["127.0.0.1:3=n3"]);
         assert_eq!(
             s.actor, "anonymous",
             "prod sets no actor, and lab's must not leak"
         );
         assert_eq!(
-            s.identity, None,
-            "fields are not inherited from current-context"
+            s.identity, "admin",
+            "fields are not inherited from current-context; the default applies"
         );
         let flags = Flags {
             context: Some("lab".into()),
@@ -372,7 +434,7 @@ creds = "prod.pem"
 
     #[test]
     fn unknown_keys_and_malformed_text_are_located_errors() {
-        let unknown = "[contexts.lab]\nserver = \"a:1\"\ntoken = \"secret\"\n";
+        let unknown = "[contexts.lab]\nserver = \"127.0.0.1:1=a\"\ntoken = \"secret\"\n";
         let msg = resolve(&Flags::default(), &env(&[]), Some(unknown))
             .unwrap_err()
             .to_string();
@@ -397,8 +459,58 @@ creds = "prod.pem"
         let e = env(&[("FLEETR_CREDS", ""), ("FLEETR_SERVER", " , ")]);
         let s = resolve(&Flags::default(), &e, Some(CFG)).unwrap();
         // Empty env values must not shadow the config file.
-        assert_eq!(s.creds.as_deref(), Some("lab.pem"));
-        assert_eq!(s.server, ["l1:1", "l2:2"]);
+        assert_eq!(s.creds.as_deref(), Some("lab-creds"));
+        assert_eq!(s.server, ["127.0.0.1:1=n1", "127.0.0.1:2=n2"]);
+    }
+
+    #[test]
+    fn bad_server_shape_is_a_located_error_per_source() {
+        for bad in ["127.0.0.1:1", "nonsense=n", "127.0.0.1:1=", "=n"] {
+            let flags = Flags {
+                server: vec![bad.into()],
+                ..Flags::default()
+            };
+            assert!(
+                matches!(
+                    resolve(&flags, &env(&[]), None),
+                    Err(ConfigError::BadServer { source: "flag", .. })
+                ),
+                "{bad}"
+            );
+        }
+        let e = env(&[("FLEETR_SERVER", "10.0.0.1:7000")]);
+        let msg = resolve(&Flags::default(), &e, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("environment") && msg.contains("ADDR=IDENTITY"),
+            "{msg}"
+        );
+        let cfg = "[contexts.a]\nserver = [\"127.0.0.1:1=ok\", \"oops\"]\n";
+        let flags = Flags {
+            context: Some("a".into()),
+            ..Flags::default()
+        };
+        let msg = resolve(&flags, &env(&[]), Some(cfg))
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("config file") && msg.contains("oops"), "{msg}");
+        // An invalid config server is not reached when a flag overrides it.
+        let flags = Flags {
+            context: Some("a".into()),
+            server: vec!["127.0.0.1:2=fine".into()],
+            ..Flags::default()
+        };
+        assert!(resolve(&flags, &env(&[]), Some(cfg)).is_ok());
+    }
+
+    #[test]
+    fn servers_helper_parses_in_order() {
+        let s = resolve(&Flags::default(), &env(&[]), Some(CFG)).unwrap();
+        let v = s.servers();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].0.to_string(), "127.0.0.1:1");
+        assert_eq!(v[1].1, "n2");
     }
 
     #[test]
