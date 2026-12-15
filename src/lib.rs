@@ -450,10 +450,16 @@ pub fn run(
             };
             let mut history = client.audit(None)?;
             history.retain(|e| e.kind == kind && e.name == *name);
+            // Who deleted it comes from the whole history, before any filter or cap.
+            let deleted = history
+                .last()
+                .filter(|e| e.event_type == EventType::Delete)
+                .map(|e| (e.rev, e.audit.actor.clone()));
+            let had_history = !history.is_empty();
             drop_excluded(&mut history, exclude_reason);
             // A gone object with no history is a plain NotFound; with history, the
             // history is the answer (that is when describe is most useful).
-            if obj.is_none() && history.is_empty() {
+            if obj.is_none() && !had_history {
                 return Err(Error::Api(ApiError::NotFound));
             }
             let total = history.len();
@@ -469,7 +475,9 @@ pub fn run(
                     "events": history.iter().map(event_json).collect::<Vec<_>>(),
                     "eventsOmitted": omitted,
                 })),
-                Output::Table => describe_table(kind, name, obj.as_ref(), &history, omitted),
+                Output::Table => {
+                    describe_table(kind, name, obj.as_ref(), deleted, &history, omitted)
+                }
             })
         }
         Command::Logs { ref pod } => client.logs(pod),
@@ -867,6 +875,7 @@ fn describe_table(
     kind: Kind,
     name: &str,
     obj: Option<&Value>,
+    deleted: Option<(u64, String)>,
     events: &[Event],
     omitted: usize,
 ) -> String {
@@ -876,12 +885,11 @@ fn describe_table(
             "{id}  (resourceVersion {})\n",
             cell(o, "/metadata/resourceVersion")
         ),
-        None => match events.last() {
-            Some(e) if e.event_type == EventType::Delete => format!(
-                "{id}  (deleted at revision {} by {}; showing history)\n",
-                e.rev, e.audit.actor
-            ),
-            _ => format!("{id}  (not found; showing history)\n"),
+        None => match deleted {
+            Some((rev, actor)) => {
+                format!("{id}  (deleted at revision {rev} by {actor}; showing history)\n")
+            }
+            None => format!("{id}  (not found; showing history)\n"),
         },
     };
     if let Some(o) = obj {
@@ -892,12 +900,12 @@ fn describe_table(
         }
     }
     out += "Events:\n";
-    if events.is_empty() {
-        out += "  <none> (no audit history: written before auditing, compacted, or filtered out)\n";
-        return out;
-    }
     if omitted > 0 {
         out += &format!("  ({omitted} older events not shown; use --events N or --all-events)\n");
+    }
+    if events.is_empty() && omitted == 0 {
+        out += "  <none> (no audit history: written before auditing, compacted, or filtered out)\n";
+        return out;
     }
     let rows = events
         .iter()

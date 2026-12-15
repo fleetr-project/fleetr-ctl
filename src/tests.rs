@@ -1544,3 +1544,51 @@ fn describe_object_without_audit_rows_renders_cleanly() {
         "--events 0 on an empty list: {out}"
     );
 }
+
+#[test]
+fn describe_events_zero_still_reports_omitted_history_and_deleter() {
+    let mut c = InProcess::default();
+    history_of_web(&mut c);
+    let out = ok(&mut c, "describe deployment web --events 0", "");
+    assert!(out.contains("(3 older events not shown"), "{out}");
+    assert!(!out.contains("<none>"), "{out}");
+
+    ok(
+        &mut c,
+        "delete deployment web --as carol --reason cleanup",
+        "",
+    );
+    let out = ok(&mut c, "describe deployment web --events 0", "");
+    assert!(
+        out.starts_with("deployment/web  (deleted at revision 4 by carol;"),
+        "{out}"
+    );
+    assert!(
+        out.contains("(4 older events not shown") && !out.contains("<none>"),
+        "{out}"
+    );
+    // Hiding the delete row by reason must not hide who deleted the object.
+    let out = ok(
+        &mut c,
+        "describe deployment web --exclude-reason cleanup",
+        "",
+    );
+    assert!(
+        out.starts_with("deployment/web  (deleted at revision 4 by carol;"),
+        "{out}"
+    );
+}
+
+#[test]
+fn describe_ignores_events_of_other_kinds_with_the_same_name() {
+    let mut c = InProcess::default();
+    history_of_web(&mut c);
+    let pod = r#"{"kind":"Pod","metadata":{"name":"web"},"spec":{"containers":[{"name":"app","image":"oci:/img"}]}}"#;
+    ok(&mut c, "--as mallory apply -f m --reason sneaky", pod);
+    let out = ok(&mut c, "describe deployment web", "");
+    assert!(!out.contains("mallory") && !out.contains("sneaky"), "{out}");
+    assert_eq!(
+        out.split("Events:\n").nth(1).unwrap().lines().count(),
+        1 + 3
+    );
+}
