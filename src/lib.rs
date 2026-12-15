@@ -912,6 +912,11 @@ fn plan_apply(
                             .unwrap_or_default(),
                     }));
                 }
+                // Checked after the conflict, as in `Api::update`: a stale write is a
+                // conflict even when it also changes an immutable field. Without this a
+                // dry run would promise an update the real apply rejects (for example a
+                // manifest naming a different node for a bound Pod).
+                client::validate_update(kind, &obj, &existing)?;
                 let mut changes = Vec::new();
                 diff("", Some(&existing), Some(&obj), &mut changes);
                 (

@@ -1134,6 +1134,103 @@ fn dry_run_reports_a_stale_resource_version_as_a_conflict() {
 }
 
 #[test]
+fn dry_run_reports_a_bound_pods_node_name_change_like_apply() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", BARE_POD);
+    ok(&mut c, "apply -f m", NODE);
+    let p: Pod = c.api.get("p", None).unwrap();
+    let n: fleetr_api::types::Node = c.api.get("a", None).unwrap();
+    c.api
+        .bind(
+            "p",
+            p.metadata.resource_version,
+            "a",
+            n.metadata.resource_version,
+            Audit::new("sched", None),
+        )
+        .unwrap();
+    let rev = c.api.current_revision();
+
+    // Leaving nodeName unset, or repeating the bound node, is unchanged.
+    assert_eq!(
+        ok(&mut c, "apply -f m --dry-run", BARE_POD),
+        "pod/p unchanged\n"
+    );
+    let same = BARE_POD.replace(r#""spec":{"#, r#""spec":{"nodeName":"a","#);
+    assert_eq!(
+        ok(&mut c, "apply -f m --dry-run", &same),
+        "pod/p unchanged\n"
+    );
+
+    // Naming a different node errors exactly as the real apply does, and writes nothing.
+    let other = BARE_POD.replace(r#""spec":{"#, r#""spec":{"nodeName":"n2","#);
+    let dry = ctl(&mut c, "apply -f m --dry-run", &other)
+        .unwrap_err()
+        .to_string();
+    let real = ctl(&mut c, "apply -f m", &other).unwrap_err().to_string();
+    assert_eq!(dry, real);
+    assert!(
+        dry.contains("spec.nodeName") && dry.contains("Immutable"),
+        "{dry}"
+    );
+    assert_eq!(c.api.current_revision(), rev, "dry run writes nothing");
+    let p: Pod = c.api.get("p", None).unwrap();
+    assert_eq!(p.spec.node_name.as_deref(), Some("a"));
+}
+
+#[test]
+fn dry_run_reports_immutable_selector_and_owner_changes_like_apply() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", DEPLOY);
+    let rev = c.api.current_revision();
+
+    // A changed selector (with its template label, so the object itself is valid)
+    // errors exactly as the real apply does.
+    let reselected = DEPLOY.replace(r#""app":"web""#, r#""app":"api""#);
+    let dry = ctl(&mut c, "apply -f m --dry-run", &reselected)
+        .unwrap_err()
+        .to_string();
+    let real = ctl(&mut c, "apply -f m", &reselected)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(dry, real);
+    assert!(
+        dry.contains("spec.selector") && dry.contains("Immutable"),
+        "{dry}"
+    );
+
+    // So does adding an owner the stored object does not have.
+    let owned = DEPLOY.replace(
+        r#""name":"web"}"#,
+        r#""name":"web","owner":{"kind":"Deployment","name":"parent","incarnation":1}}"#,
+    );
+    let dry = ctl(&mut c, "apply -f m --dry-run", &owned)
+        .unwrap_err()
+        .to_string();
+    let real = ctl(&mut c, "apply -f m", &owned).unwrap_err().to_string();
+    assert_eq!(dry, real);
+    assert!(
+        dry.contains("metadata.owner") && dry.contains("Immutable"),
+        "{dry}"
+    );
+    assert_eq!(c.api.current_revision(), rev, "dry run writes nothing");
+
+    // A stale resourceVersion still wins over the immutable-field error, as in apply.
+    ok(
+        &mut c,
+        "apply -f m",
+        &DEPLOY.replace("\"replicas\":2", "\"replicas\":3"),
+    );
+    let stale = reselected.replace(r#""name":"web""#, r#""name":"web","resourceVersion":1"#);
+    let dry = ctl(&mut c, "apply -f m --dry-run", &stale)
+        .unwrap_err()
+        .to_string();
+    let real = ctl(&mut c, "apply -f m", &stale).unwrap_err().to_string();
+    assert_eq!(dry, real);
+    assert!(dry.starts_with("conflict"), "{dry}");
+}
+
+#[test]
 fn dry_run_json_shape_is_pinned() {
     let mut c = InProcess::default();
     ok(&mut c, "apply -f m", DEPLOY);
