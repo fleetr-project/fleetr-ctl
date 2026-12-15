@@ -1070,3 +1070,313 @@ fn dry_run_pins_added_and_removed_field_rendering() {
         json!([{"path": "metadata.labels.tier", "old": "front", "new": null}])
     );
 }
+
+// ---- streaming: get -w and audit --follow ----
+
+/// Lets `idle` write to the same server the stream reads from.
+struct Shared(std::cell::RefCell<InProcess>);
+
+impl Client for Shared {
+    fn get(&self, _: Kind, _: &str, _: Option<u64>) -> Result<Value, Error> {
+        unimplemented!()
+    }
+    fn list(&self, _: Kind, _: Option<u64>) -> Result<Vec<Value>, Error> {
+        unimplemented!()
+    }
+    fn create(&mut self, _: Kind, _: Value, _: Audit) -> Result<Value, Error> {
+        unimplemented!()
+    }
+    fn update(&mut self, _: Kind, _: Value, _: Audit) -> Result<Value, Error> {
+        unimplemented!()
+    }
+    fn delete(&mut self, _: Kind, _: &str, _: Audit) -> Result<u64, Error> {
+        unimplemented!()
+    }
+    fn revision_at_time(&self, _: u64) -> Result<u64, Error> {
+        unimplemented!()
+    }
+    fn audit(&self, _: Option<u64>) -> Result<Vec<Event>, Error> {
+        unimplemented!()
+    }
+    fn logs(&self, _: &str) -> Result<String, Error> {
+        unimplemented!()
+    }
+    fn list_with_rev(&self, kind: Kind) -> Result<(Vec<Value>, u64), Error> {
+        self.0.borrow().list_with_rev(kind)
+    }
+    fn events_after(&self, k: Option<Kind>, a: Option<u64>) -> Result<(Vec<Event>, u64), Error> {
+        self.0.borrow().events_after(k, a)
+    }
+}
+
+type Step<'a> = Box<dyn FnMut(&mut InProcess) + 'a>;
+
+/// Stream `args`; after each poll the next step runs (a write), and the stream stops once
+/// the steps are used up. Returns every emitted chunk and the result.
+fn streamed(c: InProcess, args: &str, steps: Vec<Step>) -> (Vec<String>, Result<(), Error>) {
+    let cli = Cli::try_parse_from(std::iter::once("ctl").chain(args.split_whitespace())).unwrap();
+    assert!(is_streaming(&cli));
+    let shared = Shared(std::cell::RefCell::new(c));
+    let mut out = Vec::new();
+    let mut steps = steps.into_iter();
+    let r = stream(
+        cli,
+        &shared,
+        &mut |s| {
+            out.push(s.to_string());
+            Flow::Continue
+        },
+        &mut || match steps.next() {
+            Some(mut step) => {
+                step(&mut shared.0.borrow_mut());
+                Flow::Continue
+            }
+            None => Flow::Stop,
+        },
+    );
+    (out, r)
+}
+
+fn put_deploy(replicas: u32, name: &str) -> impl FnMut(&mut InProcess) + '_ {
+    move |c| {
+        let m = DEPLOY
+            .replace("\"web\"", &format!("\"{name}\""))
+            .replace(":2,", &format!(":{replicas},"));
+        ok(c, "apply -f m --as t --reason r", &m);
+    }
+}
+
+#[test]
+fn get_watch_prints_snapshot_then_each_change_in_revision_order() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m --as t", DEPLOY); // rev 1
+    let steps: Vec<Step> = vec![
+        Box::new(put_deploy(5, "web")),  // rev 2
+        Box::new(put_deploy(1, "web2")), // rev 3
+        Box::new(|c| {
+            ok(c, "delete deployment web --as t", "");
+        }), // rev 4
+    ];
+    let (out, r) = streamed(c, "get deployment -w", steps);
+    r.unwrap();
+    assert_eq!(
+        out,
+        [
+            "NAME  REPLICAS  READY  REV\nweb   2         0      1\n",
+            "rev 2 put deployment/web REPLICAS=5 READY=0\n",
+            "rev 3 put deployment/web2 REPLICAS=1 READY=0\n",
+            "rev 4 delete deployment/web\n",
+        ]
+    );
+}
+
+#[test]
+fn get_watch_of_one_name_ignores_other_objects_and_missing_name_errors() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m --as t", DEPLOY);
+    let steps: Vec<Step> = vec![
+        Box::new(put_deploy(1, "other")),
+        Box::new(put_deploy(7, "web")),
+    ];
+    let (out, r) = streamed(c, "get deployment web -w", steps);
+    r.unwrap();
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_eq!(out[1], "rev 3 put deployment/web REPLICAS=7 READY=0\n");
+
+    let (out, r) = streamed(InProcess::default(), "get deployment web -w", vec![]);
+    assert!(matches!(r, Err(Error::Api(ApiError::NotFound))), "{r:?}");
+    assert!(out.is_empty());
+}
+
+#[test]
+fn get_watch_json_is_one_valid_object_per_line() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m --as t", DEPLOY);
+    let steps: Vec<Step> = vec![
+        Box::new(put_deploy(3, "web")),
+        Box::new(|c| {
+            ok(c, "delete deployment web --as t", "");
+        }),
+    ];
+    let (out, r) = streamed(c, "get deployment -w -o json", steps);
+    r.unwrap();
+    let lines: Vec<Value> = out
+        .iter()
+        .map(|l| {
+            assert!(
+                l.ends_with('\n') && !l[..l.len() - 1].contains('\n'),
+                "{l:?}"
+            );
+            serde_json::from_str(l).unwrap()
+        })
+        .collect();
+    let summary: Vec<_> = lines
+        .iter()
+        .map(|l| (l["type"].as_str().unwrap(), l["rev"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(summary, [("snapshot", 1), ("put", 2), ("delete", 3)]);
+    assert_eq!(lines[1]["object"]["spec"]["replicas"], 3);
+    assert!(lines[2]["object"].is_null());
+    assert_eq!(lines[2]["name"], "web");
+}
+
+#[test]
+fn watch_stops_cleanly_when_the_sink_is_closed() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m --as t", DEPLOY);
+    let cli = Cli::try_parse_from(["ctl", "get", "deployment", "-w"]).unwrap();
+    let shared = Shared(std::cell::RefCell::new(c));
+    let mut emitted = 0;
+    let mut idles = 0;
+    let r = stream(
+        cli,
+        &shared,
+        &mut |_| {
+            emitted += 1;
+            Flow::Stop // as if stdout were a closed pipe
+        },
+        &mut || {
+            idles += 1;
+            Flow::Continue
+        },
+    );
+    r.unwrap();
+    assert_eq!((emitted, idles), (1, 0));
+}
+
+#[test]
+fn watch_that_falls_behind_compaction_errors_with_the_oldest_revision() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m --as t", DEPLOY); // rev 1, snapshot
+    let steps: Vec<Step> = vec![
+        // Two writes while the consumer is away, then compaction past its cursor (rev 1).
+        Box::new(|c| {
+            put_deploy(3, "web")(c); // rev 2
+            put_deploy(4, "web")(c); // rev 3
+            c.api.compact(3).unwrap();
+        }),
+    ];
+    // The first poll after the step sees cursor 1 < compacted 3. The stream errors rather
+    // than silently resyncing, and nothing from the lost range is printed.
+    let (out, r) = streamed(c, "get deployment -w", steps);
+    let msg = r.unwrap_err().to_string();
+    assert_eq!(msg, "revision compacted; the oldest readable revision is 3");
+    assert_eq!(out.len(), 1, "only the snapshot was printed: {out:?}");
+}
+
+#[test]
+fn audit_follow_dumps_history_then_only_new_rows_without_excluded_reasons() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m --as alice --reason first", DEPLOY); // rev 1
+    ok(
+        &mut c,
+        "apply -f m --as bob --reason lease",
+        &DEPLOY.replace(":2,", ":3,"),
+    ); // rev 2
+    let steps: Vec<Step> = vec![
+        Box::new(|c| {
+            ok(
+                c,
+                "apply -f m --as carol --reason lease",
+                &DEPLOY.replace(":2,", ":4,"),
+            ); // rev 3, excluded
+        }),
+        Box::new(|c| {
+            ok(
+                c,
+                "scale deployment web --replicas 9 --as dave --reason grow",
+                "",
+            );
+        }), // rev 4
+        Box::new(|c| {
+            ok(c, "delete deployment web --as erin", ""); // rev 5, no reason
+        }),
+    ];
+    let (out, r) = streamed(c, "audit --follow --exclude-reason lease", steps);
+    r.unwrap();
+    assert_eq!(
+        out,
+        [
+            "REV  TYPE  OBJECT          ACTOR  REASON\n1    put   deployment/web  alice  first\n",
+            "4  put  deployment/web  dave  grow\n",
+            "5  delete  deployment/web  erin\n",
+        ]
+    );
+}
+
+#[test]
+fn audit_follow_honours_from_rev_and_json_lines() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m --as a --reason one", DEPLOY); // rev 1
+    ok(
+        &mut c,
+        "apply -f m --as a --reason two",
+        &DEPLOY.replace(":2,", ":3,"),
+    ); // rev 2
+    let steps: Vec<Step> = vec![Box::new(put_deploy(8, "web"))]; // rev 3
+    let (out, r) = streamed(c, "audit --follow --from-rev 1 -o json", steps);
+    r.unwrap();
+    let revs: Vec<u64> = out
+        .concat()
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["rev"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(revs, [2, 3], "from-rev is exclusive; no duplicates");
+}
+
+#[test]
+fn streaming_flags_are_exclusive_with_time_travel_and_not_run_by_run() {
+    assert!(Cli::try_parse_from(["ctl", "get", "pod", "-w", "--at-rev", "1"]).is_err());
+    assert!(Cli::try_parse_from(["ctl", "get", "pod", "-w", "--at-time", "1"]).is_err());
+    let mut c = InProcess::default();
+    for args in ["get pod -w", "audit --follow"] {
+        let msg = ctl(&mut c, args, "").unwrap_err().to_string();
+        assert!(msg.contains("stream"), "{args}: {msg}");
+    }
+    let one_shot = Cli::try_parse_from(["ctl", "get", "pod"]).unwrap();
+    assert!(!is_streaming(&one_shot));
+}
+
+#[test]
+fn transports_without_watch_say_so() {
+    struct NoWatch(InProcess);
+    impl Client for NoWatch {
+        fn get(&self, k: Kind, n: &str, a: Option<u64>) -> Result<Value, Error> {
+            self.0.get(k, n, a)
+        }
+        fn list(&self, k: Kind, a: Option<u64>) -> Result<Vec<Value>, Error> {
+            self.0.list(k, a)
+        }
+        fn create(&mut self, k: Kind, o: Value, a: Audit) -> Result<Value, Error> {
+            self.0.create(k, o, a)
+        }
+        fn update(&mut self, k: Kind, o: Value, a: Audit) -> Result<Value, Error> {
+            self.0.update(k, o, a)
+        }
+        fn delete(&mut self, k: Kind, n: &str, a: Audit) -> Result<u64, Error> {
+            self.0.delete(k, n, a)
+        }
+        fn revision_at_time(&self, t: u64) -> Result<u64, Error> {
+            self.0.revision_at_time(t)
+        }
+        fn audit(&self, f: Option<u64>) -> Result<Vec<Event>, Error> {
+            self.0.audit(f)
+        }
+        fn logs(&self, p: &str) -> Result<String, Error> {
+            self.0.logs(p)
+        }
+    }
+    let cli = Cli::try_parse_from(["ctl", "get", "pod", "-w"]).unwrap();
+    let err = stream(
+        cli,
+        &NoWatch(InProcess::default()),
+        &mut |_| Flow::Continue,
+        &mut || Flow::Stop,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("not supported"), "{err}");
+}

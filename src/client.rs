@@ -21,6 +21,27 @@ pub trait Client {
     /// Every write after `from` (from the oldest retained revision when `None`).
     fn audit(&self, from: Option<u64>) -> Result<Vec<Event>, Error>;
     fn logs(&self, pod: &str) -> Result<String, Error>;
+    /// The objects of `kind` now, with the revision they were read at. Watching from that
+    /// revision with [`Client::events_after`] misses nothing and repeats nothing.
+    // shortcut: only `InProcess` streams; the network client (fleetr `NetClient`) needs a
+    // list-with-revision call and a watch/poll route on the API HTTP server first.
+    fn list_with_rev(&self, _kind: Kind) -> Result<(Vec<Value>, u64), Error> {
+        Err(no_streaming())
+    }
+    /// Every write to `kind` (all kinds when `None`) after revision `after` (after the
+    /// oldest retained revision when `None`), and the revision to resume from. Fails with
+    /// `TooOld` when `after` was compacted away.
+    fn events_after(
+        &self,
+        _kind: Option<Kind>,
+        _after: Option<u64>,
+    ) -> Result<(Vec<Event>, u64), Error> {
+        Err(no_streaming())
+    }
+}
+
+fn no_streaming() -> Error {
+    Error::Manifest("watching is not supported by this transport yet".into())
 }
 
 /// Run `$body` with `$t` bound to the Rust type of `$kind`.
@@ -112,6 +133,24 @@ impl Client for InProcess {
         let from = from.unwrap_or(self.api.compacted_revision());
         let mut w = self.api.watch(None, from)?;
         Ok(self.api.poll(&mut w)?)
+    }
+
+    fn list_with_rev(&self, kind: Kind) -> Result<(Vec<Value>, u64), Error> {
+        by_kind!(kind, T => {
+            let (objs, rev) = self.api.list::<T>(None)?;
+            Ok((objs.iter().map(to_value).collect(), rev))
+        })
+    }
+
+    fn events_after(
+        &self,
+        kind: Option<Kind>,
+        after: Option<u64>,
+    ) -> Result<(Vec<Event>, u64), Error> {
+        let from = after.unwrap_or(self.api.compacted_revision());
+        let mut w = self.api.watch(kind, from)?;
+        let events = self.api.poll(&mut w)?;
+        Ok((events, w.last))
     }
 
     fn logs(&self, pod: &str) -> Result<String, Error> {
