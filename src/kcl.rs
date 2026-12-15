@@ -1,46 +1,162 @@
 //! KCL manifest evaluation (decision: docs/poc-kcl.md in the integration repo).
 //!
 //! The only place that touches the KCL evaluator, so a switch to Nickel changes
-//! this file alone. Source text in, canonical objects (with `kind`) or a located
-//! error out; no files are read here.
+//! this file alone. Manifest source (one text, several texts, or real files)
+//! in, canonical objects (with `kind`) or a located error out.
+//!
+//! A manifest may `import fleetr` and use `fleetr.Deployment` etc. The embedded
+//! loader resolves imports from disk only, so the generated schema is
+//! materialised as an on-disk package (`fleetr/fleetr.k` plus a fixed
+//! `kcl.mod`, in a cache directory keyed by the schema hash) and handed to the
+//! evaluator as an external package. A manifest with no `import fleetr` keeps
+//! working the old way: the schema joins its package in memory and its names
+//! are in scope unqualified. Several files evaluate as one program: top-level
+//! names are shared, and each file that needs schema names imports `fleetr`
+//! itself (KCL imports are per file).
 
 use crate::Error;
-use kcl_api::gpyrpc::{Argument, ExecProgramArgs};
+use kcl_api::gpyrpc::{Argument, ExecProgramArgs, ExternalPkg};
 use kcl_api::service::service_impl::KclServiceImpl as API;
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 
 /// Name of the generated schema file inside the evaluated package.
 const SCHEMA_FILE: &str = "fleetr.k";
 
-/// Directory part of the name the evaluator sees; never exists on disk.
+/// Directory part of the name the evaluator sees for in-memory sources; never
+/// exists on disk.
 const VIRTUAL_DIR: &str = "/fleetr-virtual-manifest";
 
-/// Evaluate `code` (named `filename` in error locations) together with the
-/// generated `fleetr.k`, whose schemas are in scope without an import.
-/// `defines` are `NAME=VALUE` pairs readable with `option("NAME")`.
-///
-/// Every top-level value that is an object with a `kind`, or a list of such
-/// objects, is returned; other top-level values (helpers) are ignored. A list
-/// with some but not all items having a `kind`, or a manifest yielding no
-/// objects, is an error.
-// shortcut: fleetr.k joins the manifest's package instead of being importable
-// (`import fleetr`), since the embedded loader resolves imports from disk; add
-// an on-disk package once manifests span several files.
+/// Fixed `kcl.mod` for the materialised package (the layout the language
+/// server needs for completion; see docs/kcl-ergonomics.md in fleetr-schema).
+const KCL_MOD: &str =
+    "[package]\nname = \"manifests\"\nedition = \"v0.13.3\"\nversion = \"0.0.1\"\n";
+
+/// One manifest source: the name error locations should carry, its text, and
+/// the real path when it came from disk (real paths let sibling imports
+/// resolve relative to the manifest, as the evaluator does for files).
+struct Source {
+    display: String,
+    code: String,
+    path: Option<PathBuf>,
+}
+
+/// Evaluate `code` (named `filename` in error locations). `defines` are
+/// `NAME=VALUE` pairs readable with `option("NAME")`.
 pub fn eval(filename: &str, code: &str, defines: &[String]) -> Result<Vec<Value>, Error> {
-    // hypothesis (verified by the `real_path` tests): when the name given to the
-    // evaluator exists on disk it is resolved as a real file and the supplied
-    // text is not evaluated, giving an empty result. Evaluate under a name that
-    // cannot exist and put the real name back into error locations.
-    let virtual_name = format!("{VIRTUAL_DIR}/manifest.k");
-    // The schema file name is not given to the evaluator either: a `fleetr.k`
-    // in the working directory would otherwise replace the generated schema.
-    let virtual_schema = format!("{VIRTUAL_DIR}/{SCHEMA_FILE}");
-    let relabel = |msg: String| {
-        msg.replace(&virtual_name, filename)
-            .replace(&virtual_schema, SCHEMA_FILE)
-            .trim()
-            .to_string()
+    eval_sources(&[(filename, code)], defines)
+}
+
+/// Evaluate several manifest texts as one program; each is named in error
+/// locations by the name paired with it.
+pub fn eval_sources(sources: &[(&str, &str)], defines: &[String]) -> Result<Vec<Value>, Error> {
+    let sources: Vec<Source> = sources
+        .iter()
+        .map(|(name, code)| Source {
+            display: name.to_string(),
+            code: code.to_string(),
+            path: None,
+        })
+        .collect();
+    eval_program(&sources, defines)
+}
+
+/// Evaluate real manifest files by path as one program. Error locations name
+/// the files as given, and imports of sibling packages resolve relative to
+/// each manifest file.
+pub fn eval_files(paths: &[&Path], defines: &[String]) -> Result<Vec<Value>, Error> {
+    let mut sources = Vec::new();
+    for path in paths {
+        let code = std::fs::read_to_string(path)
+            .map_err(|e| Error::Manifest(format!("{}: {e}", path.display())))?;
+        sources.push(Source {
+            display: path.display().to_string(),
+            code,
+            path: Some(path.to_path_buf()),
+        });
+    }
+    eval_program(&sources, defines)
+}
+
+/// True when `code` has a top-level `import fleetr` (also `import fleetr as f`).
+/// Line-based: a commented-out import does not count, but an import-looking
+/// line inside a multi-line string would; that only switches the manifest to
+/// the import form, where unqualified schema names then fail loudly instead of
+/// evaluating wrongly.
+fn imports_fleetr(code: &str) -> bool {
+    code.lines().any(|line| {
+        let mut tokens = line.split_whitespace();
+        tokens.next() == Some("import")
+            && tokens.next().is_some_and(|t| {
+                let t = t.trim_end_matches(';');
+                t == "fleetr" || t.starts_with("fleetr.")
+            })
+    })
+}
+
+/// FNV-1a hash, stable across runs and releases (unlike `DefaultHasher`), so
+/// the cache directory name only changes when the schema does.
+fn schema_hash(schema: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in schema.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Write `body` to `path` unless it already holds exactly that, via a
+/// unique temporary file and rename so concurrent evaluations never see a
+/// half-written package.
+fn write_if_changed(path: &Path, body: &str) -> Result<(), Error> {
+    if std::fs::read_to_string(path).is_ok_and(|old| old == body) {
+        return Ok(());
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{n}", std::process::id()));
+    std::fs::write(&tmp, body)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            Error::Manifest(format!(
+                "cannot materialise the fleetr KCL package at {}: {e}",
+                path.display()
+            ))
+        })
+}
+
+/// Materialise `<cache>/fleetr/kcl-<schema hash>/{kcl.mod,fleetr/fleetr.k}` and
+/// return its root. The cache base is `$XDG_CACHE_HOME`, else `$HOME/.cache`,
+/// else the system temp directory.
+fn package_dir(schema: &str) -> Result<PathBuf, Error> {
+    let base = match std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        Some(x) => PathBuf::from(x),
+        None => match std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            Some(home) => PathBuf::from(home).join(".cache"),
+            None => std::env::temp_dir(),
+        },
     };
+    let root = base
+        .join("fleetr")
+        .join(format!("kcl-{:016x}", schema_hash(schema)));
+    std::fs::create_dir_all(root.join("fleetr")).map_err(|e| {
+        Error::Manifest(format!(
+            "cannot materialise the fleetr KCL package at {}: {e}",
+            root.display()
+        ))
+    })?;
+    write_if_changed(&root.join("kcl.mod"), KCL_MOD)?;
+    write_if_changed(&root.join("fleetr").join(SCHEMA_FILE), schema)?;
+    Ok(root)
+}
+
+fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Error> {
+    if sources.is_empty() {
+        return Err(Error::Manifest(
+            "KCL manifest has no files to evaluate".to_string(),
+        ));
+    }
     let mut args = Vec::new();
     for d in defines {
         let (name, value) = d
@@ -51,12 +167,63 @@ pub fn eval(filename: &str, code: &str, defines: &[String]) -> Result<Vec<Value>
             value: value.to_string(),
         });
     }
-    let exec = ExecProgramArgs {
-        k_filename_list: vec![virtual_schema.clone(), virtual_name.clone()],
-        k_code_list: vec![fleetr_schema::generate(), code.to_string()],
+    let schema = fleetr_schema::generate();
+    // Relabel evaluator-internal names back to the manifest's own names.
+    let mut relabels: Vec<(String, String)> = Vec::new();
+    let mut exec = ExecProgramArgs {
         args,
         disable_none: true,
         ..Default::default()
+    };
+    if sources.iter().any(|s| imports_fleetr(&s.code)) {
+        // Import form: the schema lives on disk as package `fleetr`. Passing it
+        // as an external package (not only `work_dir`) is what lets a manifest
+        // outside the package directory import it: the loader otherwise looks
+        // for `fleetr/` beside the manifest file (probed against kcl v0.13.3).
+        let root = package_dir(&schema)?;
+        exec.work_dir = root.display().to_string();
+        exec.external_pkgs = vec![ExternalPkg {
+            pkg_name: "fleetr".to_string(),
+            pkg_path: root.join("fleetr").display().to_string(),
+        }];
+        if sources.iter().all(|s| s.path.is_some()) {
+            // Real files by path: locations and sibling imports are the
+            // evaluator's own, nothing to relabel.
+            exec.k_filename_list = sources.iter().map(|s| s.display.clone()).collect();
+        } else {
+            for (i, s) in sources.iter().enumerate() {
+                let virtual_name = format!("{VIRTUAL_DIR}/{i}.k");
+                relabels.push((virtual_name.clone(), s.display.clone()));
+                exec.k_filename_list.push(virtual_name);
+                exec.k_code_list.push(s.code.clone());
+            }
+        }
+    } else {
+        // Un-imported form: the schema joins the manifest's package in memory.
+        // hypothesis (verified by the `real_path` tests): when the name given
+        // to the evaluator exists on disk it is resolved as a real file and
+        // the supplied text is not evaluated, giving an empty result.
+        // Evaluate under names that cannot exist and put the real names back
+        // into error locations. The schema file name is virtual too: a
+        // `fleetr.k` in the working directory would otherwise replace the
+        // generated schema.
+        let virtual_schema = format!("{VIRTUAL_DIR}/{SCHEMA_FILE}");
+        relabels.push((virtual_schema.clone(), SCHEMA_FILE.to_string()));
+        exec.k_filename_list.push(virtual_schema);
+        exec.k_code_list.push(schema);
+        for (i, s) in sources.iter().enumerate() {
+            let virtual_name = format!("{VIRTUAL_DIR}/{i}.k");
+            relabels.push((virtual_name.clone(), s.display.clone()));
+            exec.k_filename_list.push(virtual_name);
+            exec.k_code_list.push(s.code.clone());
+        }
+    }
+    let relabel = |msg: String| {
+        let mut msg = msg;
+        for (from, to) in &relabels {
+            msg = msg.replace(from, to);
+        }
+        msg.trim().to_string()
     };
     // A type error comes back as `Err`, a failed `check:` as `Ok` with a message;
     // both are failures.
@@ -65,7 +232,15 @@ pub fn eval(filename: &str, code: &str, defines: &[String]) -> Result<Vec<Value>
         Ok(r) if !r.err_message.is_empty() => return Err(Error::Manifest(relabel(r.err_message))),
         Ok(r) => r,
     };
-    let top: Value = serde_json::from_str(&result.json_result)
+    collect_objects(&result.json_result)
+}
+
+/// Every top-level value that is an object with a `kind`, or a list of such
+/// objects; other top-level values (helpers) are ignored. A list with some but
+/// not all items having a `kind`, or a manifest yielding no objects, is an
+/// error.
+fn collect_objects(json_result: &str) -> Result<Vec<Value>, Error> {
+    let top: Value = serde_json::from_str(json_result)
         .map_err(|e| Error::Manifest(format!("KCL produced unreadable JSON: {e}")))?;
     let mut objs = Vec::new();
     for (key, v) in top.as_object().into_iter().flatten() {

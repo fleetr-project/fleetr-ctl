@@ -3,8 +3,10 @@
 //! Sans-IO: [`run`] takes parsed arguments, a [`Client`] and a file reader, and
 //! returns the text to print. The `fleetr` binary owns stdin/stdout and the network.
 //! Manifests are KCL files (`*.k`, evaluated against the generated `fleetr.k`
-//! schema, see [`kcl`]) or JSON objects (or an array of them) in the canonical
-//! resource form plus a top-level `kind` field. The server re-validates both.
+//! schema, see [`kcl`]; several `-f` files evaluate as one program, and a file
+//! may `import fleetr` instead of using the schema names unqualified) or one
+//! JSON object (or an array of them) in the canonical resource form plus a
+//! top-level `kind` field. The server re-validates both.
 
 pub mod client;
 pub mod config;
@@ -57,9 +59,10 @@ pub enum Output {
 pub enum Command {
     /// Create or update the objects in a manifest (KCL `*.k`, otherwise JSON).
     Apply {
-        /// Manifest path ("-" for stdin, read as JSON).
-        #[arg(short, long)]
-        file: String,
+        /// Manifest path ("-" for stdin, read as JSON). Repeat `-f` to
+        /// evaluate several KCL (`*.k`) files as one manifest.
+        #[arg(short, long, required = true)]
+        file: Vec<String>,
         /// KCL option, readable with `option("NAME")` (repeatable).
         #[arg(short = 'D', value_name = "NAME=VALUE")]
         define: Vec<String>,
@@ -79,9 +82,10 @@ pub enum Command {
     /// This checks the manifest only: rules that need the cluster (cross-object
     /// checks, admission, conflicts) are still enforced by the server at `apply`.
     Validate {
-        /// Manifest path ("-" for stdin, read as JSON).
-        #[arg(short, long)]
-        file: String,
+        /// Manifest path ("-" for stdin, read as JSON). Repeat `-f` to
+        /// evaluate several KCL (`*.k`) files as one manifest.
+        #[arg(short, long, required = true)]
+        file: Vec<String>,
         /// KCL option, readable with `option("NAME")` (repeatable).
         #[arg(short = 'D', value_name = "NAME=VALUE")]
         define: Vec<String>,
@@ -93,9 +97,10 @@ pub enum Command {
     /// and fed back to `apply -f -`. `-o` has no effect: the output is always JSON.
     /// Runs the same checks as `validate` first, and fails the same way. Manifest-side only: the server still validates at `apply`.
     Render {
-        /// Manifest path ("-" for stdin, read as JSON).
-        #[arg(short, long)]
-        file: String,
+        /// Manifest path ("-" for stdin, read as JSON). Repeat `-f` to
+        /// evaluate several KCL (`*.k`) files as one manifest.
+        #[arg(short, long, required = true)]
+        file: Vec<String>,
         /// KCL option, readable with `option("NAME")` (repeatable).
         #[arg(short = 'D', value_name = "NAME=VALUE")]
         define: Vec<String>,
@@ -602,22 +607,38 @@ fn mutate_field(
     Ok(true)
 }
 
-/// Read and evaluate a manifest: KCL `*.k` with `-D` defines, otherwise one JSON object
-/// or an array of them. Shared by `apply`, `validate` and `render`.
+/// Read and evaluate a manifest: KCL `*.k` files (several evaluate as one
+/// program) with `-D` defines, otherwise one JSON object or an array of them.
+/// Shared by `apply`, `validate` and `render`.
 fn load_manifest(
-    file: &str,
+    files: &[String],
     define: &[String],
     read_file: &mut dyn FnMut(&str) -> std::io::Result<String>,
 ) -> Result<Vec<Value>, Error> {
-    let text = read_file(file).map_err(|e| Error::Manifest(format!("{file}: {e}")))?;
-    if file.ends_with(".k") {
-        return kcl::eval(file, &text, define);
+    if files.iter().all(|f| f.ends_with(".k")) {
+        let mut texts = Vec::new();
+        for file in files {
+            texts.push(read_file(file).map_err(|e| Error::Manifest(format!("{file}: {e}")))?);
+        }
+        let sources: Vec<(&str, &str)> = files
+            .iter()
+            .map(String::as_str)
+            .zip(texts.iter().map(String::as_str))
+            .collect();
+        return kcl::eval_sources(&sources, define);
+    }
+    if files.len() != 1 {
+        return Err(Error::Manifest(
+            "several -f files must all be KCL (*.k) manifests".into(),
+        ));
     }
     if !define.is_empty() {
         return Err(Error::Manifest(
             "-D only applies to KCL (*.k) manifests".into(),
         ));
     }
+    let file = &files[0];
+    let text = read_file(file).map_err(|e| Error::Manifest(format!("{file}: {e}")))?;
     Ok(
         match serde_json::from_str(&text).map_err(|e| Error::Manifest(e.to_string()))? {
             Value::Array(items) => items,
@@ -629,14 +650,15 @@ fn load_manifest(
 /// [`load_manifest`], but a manifest that yields no objects is an error (KCL already is;
 /// this covers `[]` in JSON). `apply` keeps treating an empty JSON array as a no-op.
 fn load_manifest_nonempty(
-    file: &str,
+    files: &[String],
     define: &[String],
     read_file: &mut dyn FnMut(&str) -> std::io::Result<String>,
 ) -> Result<Vec<Value>, Error> {
-    let items = load_manifest(file, define, read_file)?;
+    let items = load_manifest(files, define, read_file)?;
     if items.is_empty() {
         return Err(Error::Manifest(format!(
-            "{file}: the manifest has no objects"
+            "{}: the manifest has no objects",
+            files.join(", ")
         )));
     }
     Ok(items)
