@@ -8,12 +8,14 @@
 
 pub mod client;
 pub mod kcl;
+mod stream;
 
 pub use client::{Client, InProcess};
 use fleetr_api::api::{Audit, Error as ApiError, Event, EventType};
 use fleetr_api::types::Kind;
 use serde_json::{json, Value};
 use std::fmt;
+pub use stream::{is_streaming, stream, Flow};
 
 #[derive(clap::Parser, Debug)]
 #[command(name = "ctl", about = "Command-line client")]
@@ -66,6 +68,10 @@ pub enum Command {
         /// `...+09:00`) or epoch milliseconds.
         #[arg(long, value_name = "TIME", value_parser = parse_time)]
         at_time: Option<u64>,
+        /// After the current state, keep printing every change (one line each, tagged
+        /// with its revision) until interrupted. `-o json` prints JSON lines.
+        #[arg(short = 'w', long, conflicts_with_all = ["at_rev", "at_time"])]
+        watch: bool,
     },
     /// Delete an object.
     Delete {
@@ -109,6 +115,10 @@ pub enum Command {
         /// Hide events whose reason is exactly this (repeatable), e.g. `lease`.
         #[arg(long = "exclude-reason", value_name = "REASON")]
         exclude_reason: Vec<String>,
+        /// After the existing events, keep printing new ones until interrupted.
+        /// `-o json` prints JSON lines.
+        #[arg(long)]
+        follow: bool,
     },
 }
 
@@ -317,7 +327,11 @@ pub fn run(
             name,
             at_rev,
             at_time,
+            watch,
         } => {
+            if watch {
+                return Err(streaming_only("get -w"));
+            }
             // The time is resolved to a revision first, so everything below (and the
             // output) is identical to `--at-rev`; API errors are surfaced unchanged.
             let at_rev = match at_time {
@@ -408,7 +422,11 @@ pub fn run(
         Command::Audit {
             from_rev,
             ref exclude_reason,
+            follow,
         } => {
+            if follow {
+                return Err(streaming_only("audit --follow"));
+            }
             let mut events = client.audit(from_rev)?;
             // Client-side filter; the API does not need to change for this.
             events.retain(|e| {
@@ -423,6 +441,12 @@ pub fn run(
             })
         }
     }
+}
+
+fn streaming_only(what: &str) -> Error {
+    Error::Manifest(format!(
+        "`{what}` streams its output; call `stream` instead of `run` (see `is_streaming`)"
+    ))
 }
 
 /// `deployment/web` or (`deployment`, `web`) -> (kind, name).
@@ -707,8 +731,9 @@ fn cell(v: &Value, pointer: &str) -> String {
     }
 }
 
-fn object_table(kind: Kind, objs: &[Value]) -> String {
-    let cols: &[(&str, &str)] = match kind {
+/// Table columns (header, JSON pointer) shown for each kind.
+fn columns(kind: Kind) -> &'static [(&'static str, &'static str)] {
+    match kind {
         Kind::Node => &[
             ("NAME", "/metadata/name"),
             ("READY", "/status/ready"),
@@ -747,7 +772,11 @@ fn object_table(kind: Kind, objs: &[Value]) -> String {
             ("VOLUME", "/spec/volumeName"),
             ("REV", "/metadata/resourceVersion"),
         ],
-    };
+    }
+}
+
+fn object_table(kind: Kind, objs: &[Value]) -> String {
+    let cols = columns(kind);
     let rows = objs
         .iter()
         .map(|o| cols.iter().map(|(_, p)| cell(o, p)).collect())
@@ -755,7 +784,7 @@ fn object_table(kind: Kind, objs: &[Value]) -> String {
     table(&cols.iter().map(|(h, _)| *h).collect::<Vec<_>>(), rows)
 }
 
-fn event_type(e: &Event) -> &'static str {
+pub(crate) fn event_type(e: &Event) -> &'static str {
     match e.event_type {
         EventType::Put => "put",
         EventType::Delete => "delete",
