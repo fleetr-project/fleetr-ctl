@@ -584,6 +584,149 @@ fn real_path_schema_file_in_cwd_does_not_shadow_the_generated_schema() {
     assert!(!msg.contains("fleetr-virtual"), "{msg}");
 }
 
+/// A Deployment `web` with the schema names unqualified (in-scope form).
+const WEB_IN_SCOPE: &str = r#"web = Deployment {
+    metadata = {name = "web", labels = {app = "web"}}
+    spec = {
+        replicas = 2
+        selector = {app = "web"}
+        template = {
+            labels = {app = "web"}
+            spec = {containers = [Container {name = "app", image = "oci:/img"}]}
+        }
+    }
+}
+"#;
+
+/// The same Deployment through `import fleetr`.
+const WEB_IMPORTED: &str = r#"import fleetr
+
+web = fleetr.Deployment {
+    metadata = {name = "web", labels = {app = "web"}}
+    spec = {
+        replicas = 2
+        selector = {app = "web"}
+        template = {
+            labels = {app = "web"}
+            spec = {containers = [fleetr.Container {name = "app", image = "oci:/img"}]}
+        }
+    }
+}
+"#;
+
+#[test]
+fn import_form_equals_in_scope_form() {
+    let imported = kcl::eval("main.k", WEB_IMPORTED, &[]).unwrap();
+    let in_scope = kcl::eval("main.k", WEB_IN_SCOPE, &[]).unwrap();
+    assert_eq!(imported, in_scope);
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0]["kind"], "Deployment");
+    assert_eq!(imported[0]["spec"]["replicas"], 2);
+}
+
+#[test]
+fn un_imported_manifest_still_works() {
+    // A commented-out import must not switch the manifest to the import form:
+    // the unqualified schema names would then be undefined.
+    let code = format!("# import fleetr\n{WEB_IN_SCOPE}");
+    let objs = kcl::eval("main.k", &code, &[]).unwrap();
+    assert_eq!(objs.len(), 1);
+    assert_eq!(objs[0]["metadata"]["name"], "web");
+}
+
+/// A scratch directory for real manifest files, removed by the caller.
+fn manifest_dir(tag: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("fleetr-ctl-{tag}-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const COMMON_K: &str = "labels = {app = \"web\"}\nreplicas = 3\nimage = \"oci:/img\"\n";
+
+fn objects_k(replicas: &str) -> String {
+    format!(
+        r#"import fleetr
+
+web = fleetr.Deployment {{
+    metadata = {{name = "web", labels = labels}}
+    spec = {{
+        replicas = {replicas}
+        selector = labels
+        template = {{
+            labels = labels
+            spec = {{containers = [fleetr.Container {{name = "app", image = image}}]}}
+        }}
+    }}
+}}
+"#
+    )
+}
+
+#[test]
+fn two_file_manifest_evaluates_as_one_program() {
+    let dir = manifest_dir("two-file");
+    let common = dir.join("common.k");
+    let objects = dir.join("objects.k");
+    std::fs::write(&common, COMMON_K).unwrap();
+    std::fs::write(&objects, objects_k("replicas")).unwrap();
+    let objs = kcl::eval_files(&[&common, &objects], &[]);
+    std::fs::remove_dir_all(&dir).ok();
+    let objs = objs.unwrap();
+    assert_eq!(objs.len(), 1, "{objs:?}");
+    // Values come from common.k: the files share one top-level scope.
+    assert_eq!(objs[0]["spec"]["replicas"], 3);
+    assert_eq!(objs[0]["metadata"]["labels"]["app"], "web");
+    assert_eq!(
+        objs[0]["spec"]["template"]["spec"]["containers"][0]["image"],
+        "oci:/img"
+    );
+}
+
+#[test]
+fn type_error_is_located_in_the_second_file() {
+    let dir = manifest_dir("two-file-err");
+    let common = dir.join("common.k");
+    let objects = dir.join("objects.k");
+    std::fs::write(&common, COMMON_K).unwrap();
+    std::fs::write(&objects, objects_k("\"two\"")).unwrap();
+    let err = kcl::eval_files(&[&common, &objects], &[]).unwrap_err();
+    std::fs::remove_dir_all(&dir).ok();
+    let msg = err.to_string();
+    assert!(msg.contains("expected int"), "{msg}");
+    assert!(
+        msg.contains("objects.k:"),
+        "error must name the second file: {msg}"
+    );
+    assert!(
+        !msg.contains("common.k:"),
+        "error must not blame the first file: {msg}"
+    );
+}
+
+#[test]
+fn apply_evaluates_several_kcl_files_as_one_manifest() {
+    let mut c = InProcess::default();
+    let cli = Cli::try_parse_from(["ctl", "apply", "-f", "common.k", "-f", "objects.k"]).unwrap();
+    let objects = objects_k("replicas");
+    let out = run(cli, &mut c, &mut |path: &str| match path {
+        "common.k" => Ok(COMMON_K.to_string()),
+        "objects.k" => Ok(objects.clone()),
+        other => panic!("unexpected path {other}"),
+    })
+    .unwrap();
+    assert_eq!(out, "deployment/web created\n");
+    let web: Deployment = c.api.get("web", None).unwrap();
+    assert_eq!(web.spec.replicas, 3);
+
+    // Mixing JSON into a multi-file manifest is rejected, writing nothing.
+    let cli = Cli::try_parse_from(["ctl", "apply", "-f", "objects.k", "-f", "m"]).unwrap();
+    let err = run(cli, &mut c, &mut |_| Ok(objects.clone())).unwrap_err();
+    assert!(err.to_string().contains("all be KCL"), "{err}");
+    assert_eq!(c.api.current_revision(), 1);
+}
+
 /// Deployment `web` written at 1000 ms (replicas 2) and again at 2000 ms (replicas 5).
 fn timed() -> InProcess {
     let mut c = InProcess::default();
