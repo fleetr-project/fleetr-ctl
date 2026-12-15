@@ -235,6 +235,10 @@ impl fmt::Display for Error {
                     f,
                     "outcome unknown: the write may or may not have applied; re-read the object and retry if needed"
                 ),
+                ApiError::Expired => write!(
+                    f,
+                    "timed out: the write may or may not have applied; re-read the object and retry if needed"
+                ),
                 ApiError::Corrupt(m) => write!(f, "corrupt stored object: {m}"),
                 ApiError::Rejected(m) => write!(f, "rejected by the server: {m}"),
             },
