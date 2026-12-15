@@ -308,7 +308,7 @@ pub fn run(
                 }
             };
             if dry_run {
-                return plan_apply(client, items, cli.output);
+                return plan_apply(client, items, &audit(reason.clone()), cli.output);
             }
             apply(client, items, audit(reason.clone()))
         }
@@ -591,7 +591,21 @@ fn diff(path: &str, old: Option<&Value>, new: Option<&Value>, out: &mut Vec<Chan
 
 /// `apply --dry-run`: what `apply` would do, computed from reads only. Nothing is written,
 /// so no revision is consumed and no audit row is added.
-fn plan_apply(client: &mut dyn Client, items: Vec<Value>, output: Output) -> Result<String, Error> {
+///
+/// Unlike a real apply, which can fail midway with `Error::Partial`, a dry run reports the
+/// first invalid object as a plain error, since nothing was written.
+fn plan_apply(
+    client: &mut dyn Client,
+    items: Vec<Value>,
+    audit: &Audit,
+    output: Output,
+) -> Result<String, Error> {
+    // A real write is refused without an actor, so a dry run must be too.
+    // shortcut: mirrors `check_audit` in fleetr-api (pub(crate) there); call it once
+    // fleetr-api exports it, so the rule cannot drift.
+    if audit.actor.trim().is_empty() {
+        return Err(Error::Api(ApiError::MissingActor));
+    }
     let objs = parse_objects(items)?;
     // Validate everything first: a real apply rejects an invalid object at its write, and a
     // dry run must not report success for a manifest the server would refuse.

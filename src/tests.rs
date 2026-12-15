@@ -1018,3 +1018,55 @@ fn dry_run_sees_an_object_named_twice_like_apply_does() {
     );
     assert_eq!(c.api.current_revision(), 0);
 }
+
+#[test]
+fn dry_run_requires_an_actor_like_apply() {
+    let mut c = InProcess::default();
+    for actor in ["--as=", "--as=%20"] {
+        let actor = actor.replace("%20", " ");
+        let cli = |extra: &str| {
+            let mut args = vec![
+                "ctl".to_string(),
+                actor.clone(),
+                "apply".into(),
+                "-f".into(),
+                "m".into(),
+            ];
+            args.extend(extra.split_whitespace().map(String::from));
+            Cli::try_parse_from(args).unwrap()
+        };
+        let mut read = |_: &str| Ok(DEPLOY.to_string());
+        let dry = run(cli("--dry-run"), &mut c, &mut read)
+            .unwrap_err()
+            .to_string();
+        let real = run(cli(""), &mut c, &mut read).unwrap_err().to_string();
+        assert_eq!(dry, real);
+        assert!(dry.contains("actor is required"), "{dry}");
+    }
+    assert_eq!(c.api.current_revision(), 0);
+}
+
+#[test]
+fn dry_run_pins_added_and_removed_field_rendering() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", DEPLOY);
+    let labelled = DEPLOY.replace(
+        r#""name":"web"}"#,
+        r#""name":"web","labels":{"tier":"front"}}"#,
+    );
+    assert_eq!(
+        ok(&mut c, "apply -f m --dry-run", &labelled),
+        "deployment/web would be updated\n  metadata.labels.tier: (added) \"front\"\n"
+    );
+    ok(&mut c, "apply -f m", &labelled);
+    assert_eq!(
+        ok(&mut c, "apply -f m --dry-run", DEPLOY),
+        "deployment/web would be updated\n  metadata.labels.tier: \"front\" (removed)\n"
+    );
+    let v: Value =
+        serde_json::from_str(&ok(&mut c, "-o json apply -f m --dry-run", DEPLOY)).unwrap();
+    assert_eq!(
+        v[0]["changes"],
+        json!([{"path": "metadata.labels.tier", "old": "front", "new": null}])
+    );
+}
