@@ -1783,7 +1783,17 @@ fn validate_reports_every_failure_and_applies_resource_rules() {
         "{err}"
     );
     // Empty and unparsable manifests fail too.
-    assert_eq!(offline("validate -f m", "[]").unwrap(), "");
+    for cmd in ["validate -f m", "render -f m"] {
+        let err = offline(cmd, "[]").unwrap_err().to_string();
+        assert!(
+            err.contains("m: the manifest has no objects"),
+            "{cmd}: {err}"
+        );
+    }
+    // render refuses what validate refuses.
+    assert!(offline("render -f m", &no_name).is_err());
+    // apply keeps treating an empty array as a no-op.
+    assert_eq!(ok(&mut InProcess::default(), "apply -f m", "[]"), "");
     assert!(offline("validate -f m", "not json").is_err());
 }
 

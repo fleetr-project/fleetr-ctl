@@ -91,7 +91,7 @@ pub enum Command {
     /// Prints the objects exactly as `apply` would send them (defaults filled, `kind`
     /// included) as one JSON array with sorted keys, so the output can be diffed in CI
     /// and fed back to `apply -f -`. `-o` has no effect: the output is always JSON.
-    /// Like `validate`, this is manifest-side only; the server still validates at `apply`.
+    /// Runs the same checks as `validate` first, and fails the same way. Manifest-side only: the server still validates at `apply`.
     Render {
         /// Manifest path ("-" for stdin, read as JSON).
         #[arg(short, long)]
@@ -622,6 +622,22 @@ fn load_manifest(
     )
 }
 
+/// [`load_manifest`], but a manifest that yields no objects is an error (KCL already is;
+/// this covers `[]` in JSON). `apply` keeps treating an empty JSON array as a no-op.
+fn load_manifest_nonempty(
+    file: &str,
+    define: &[String],
+    read_file: &mut dyn FnMut(&str) -> std::io::Result<String>,
+) -> Result<Vec<Value>, Error> {
+    let items = load_manifest(file, define, read_file)?;
+    if items.is_empty() {
+        return Err(Error::Manifest(format!(
+            "{file}: the manifest has no objects"
+        )));
+    }
+    Ok(items)
+}
+
 /// True for commands that never need a server: the caller must not build a [`Client`]
 /// (or look for credentials) for them and should call [`run_offline`] instead.
 pub fn is_offline(cli: &Cli) -> bool {
@@ -639,11 +655,13 @@ pub fn run_offline(
 ) -> Result<String, Error> {
     match &cli.command {
         Command::Validate { file, define } => {
-            let items = load_manifest(file, define, read_file)?;
+            let items = load_manifest_nonempty(file, define, read_file)?;
             validate_items(items)
         }
         Command::Render { file, define } => {
-            let items = load_manifest(file, define, read_file)?;
+            let items = load_manifest_nonempty(file, define, read_file)?;
+            // Same checks as `validate`, so a manifest it rejects never renders.
+            validate_items(items.clone())?;
             let objs = parse_objects(items)?;
             let rendered: Vec<Value> = objs
                 .into_iter()
