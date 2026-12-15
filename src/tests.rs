@@ -1380,3 +1380,167 @@ fn transports_without_watch_say_so() {
     .unwrap_err();
     assert!(err.to_string().contains("not supported"), "{err}");
 }
+
+/// Create, then change the replicas (alice, "scale-up") and the status (agent-a, "ready").
+fn history_of_web(c: &mut InProcess) {
+    ok(c, "--as alice apply -f m --reason launch", DEPLOY);
+    ok(
+        c,
+        "--as bob scale deployment web --replicas 3 --reason scale-up",
+        "",
+    );
+    let mut d: Deployment = c.api.get("web", None).unwrap();
+    d.status.ready_replicas = 3;
+    c.api
+        .update(d, Audit::new("agent-a", Some("ready")))
+        .unwrap();
+}
+
+#[test]
+fn describe_shows_state_and_that_objects_events_in_order() {
+    let mut c = InProcess::default();
+    history_of_web(&mut c);
+    // Another object's writes must not leak into web's history.
+    ok(
+        &mut c,
+        "--as mallory apply -f m",
+        &DEPLOY.replace("web", "other"),
+    );
+
+    let out = ok(&mut c, "describe deployment web", "");
+    assert!(
+        out.starts_with("deployment/web  (resourceVersion 3)\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("REPLICAS: 3\n") && out.contains("READY: 3\n"),
+        "{out}"
+    );
+    assert!(!out.contains("mallory") && !out.contains("other"), "{out}");
+    let events: Vec<&str> = out.split("Events:\n").nth(1).unwrap().lines().collect();
+    assert_eq!(events.len(), 1 + 3, "{out}");
+    for (line, (rev, actor, reason)) in events[1..].iter().zip([
+        ("1", "alice", "launch"),
+        ("2", "bob", "scale-up"),
+        ("3", "agent-a", "ready"),
+    ]) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(cols, [rev, "put", actor, reason], "{out}");
+    }
+    // Kind aliases work like in `get`.
+    assert_eq!(ok(&mut c, "describe deploy web", ""), out);
+}
+
+#[test]
+fn describe_caps_events_and_honours_the_overrides() {
+    let mut c = InProcess::default();
+    history_of_web(&mut c);
+    let out = ok(&mut c, "describe deployment web --events 1", "");
+    assert!(out.contains("(2 older events not shown"), "{out}");
+    assert!(
+        out.contains("agent-a") && !out.contains("alice") && !out.contains("bob"),
+        "{out}"
+    );
+    // clap rejects the combination rather than silently picking one.
+    assert!(ctl(
+        &mut c,
+        "describe deployment web --events 1 --all-events",
+        ""
+    )
+    .is_err());
+    let all = ok(&mut c, "describe deployment web --all-events", "");
+    assert!(all.contains("alice") && !all.contains("not shown"), "{all}");
+
+    // The default cap is 20: 25 writes show the newest 20.
+    for i in 0..22 {
+        let mut d: Deployment = c.api.get("web", None).unwrap();
+        d.status.ready_replicas = i;
+        c.api
+            .update(d, Audit::new("agent-a", Some("tick")))
+            .unwrap();
+    }
+    let out = ok(&mut c, "describe deployment web", "");
+    assert!(out.contains("(5 older events not shown"), "{out}");
+    assert_eq!(
+        out.split("Events:\n").nth(1).unwrap().lines().count(),
+        1 + 1 + 20
+    );
+    let out = ok(&mut c, "describe deployment web --exclude-reason tick", "");
+    assert!(!out.contains("tick") && out.contains("launch"), "{out}");
+}
+
+#[test]
+fn describe_json_shape_is_pinned() {
+    let mut c = InProcess::default();
+    history_of_web(&mut c);
+    let j: Value = serde_json::from_str(&ok(
+        &mut c,
+        "describe deployment web --events 2 -o json",
+        "",
+    ))
+    .unwrap();
+    let obj = j.as_object().unwrap();
+    let mut keys: Vec<_> = obj.keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["events", "eventsOmitted", "found", "kind", "name", "object"]
+    );
+    assert_eq!(
+        (&j["kind"], &j["name"], &j["found"]),
+        (&json!("deployment"), &json!("web"), &json!(true))
+    );
+    assert_eq!(j["eventsOmitted"], 1);
+    assert_eq!(j["object"]["spec"]["replicas"], 3);
+    assert_eq!(
+        j["events"],
+        json!([
+            {"rev":2,"type":"put","kind":"deployment","name":"web","actor":"bob","reason":"scale-up"},
+            {"rev":3,"type":"put","kind":"deployment","name":"web","actor":"agent-a","reason":"ready"},
+        ])
+    );
+}
+
+#[test]
+fn describe_deleted_object_shows_its_history_and_unknown_is_not_found() {
+    let mut c = InProcess::default();
+    history_of_web(&mut c);
+    ok(
+        &mut c,
+        "delete deployment web --as carol --reason cleanup",
+        "",
+    );
+
+    let out = ok(&mut c, "describe deployment web", "");
+    assert!(
+        out.starts_with("deployment/web  (deleted at revision 4 by carol; showing history)\n"),
+        "{out}"
+    );
+    assert!(!out.contains("REPLICAS"), "no current state to show: {out}");
+    assert!(out.contains("launch") && out.contains("cleanup"), "{out}");
+    let j: Value =
+        serde_json::from_str(&ok(&mut c, "describe deployment web -o json", "")).unwrap();
+    assert_eq!((&j["found"], &j["object"]), (&json!(false), &Value::Null));
+    assert_eq!(j["events"].as_array().unwrap().len(), 4);
+    assert_eq!(j["events"][3]["type"], "delete");
+
+    // Never existed: the plain error, not an empty page.
+    let err = ctl(&mut c, "describe deployment ghost", "").unwrap_err();
+    assert!(matches!(err, Error::Api(ApiError::NotFound)), "{err:?}");
+}
+
+#[test]
+fn describe_object_without_audit_rows_renders_cleanly() {
+    let mut c = InProcess::default();
+    ok(&mut c, "--as alice apply -f m", DEPLOY);
+    ok(&mut c, "--as bob scale deployment web --replicas 3", "");
+    // Compaction drops the rows of revisions it covers; the object itself survives.
+    c.api.compact(2).unwrap();
+    let out = ok(&mut c, "describe deployment web --events 0", "");
+    assert!(out.contains("REPLICAS: 3\n"), "{out}");
+    assert!(out.contains("Events:\n  <none>"), "{out}");
+    assert!(
+        !out.contains("older events"),
+        "--events 0 on an empty list: {out}"
+    );
+}

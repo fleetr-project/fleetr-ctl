@@ -1,4 +1,4 @@
-//! CLI library behind 'fleetr ctl': apply, get, delete, logs, audit.
+//! CLI library behind 'fleetr ctl': apply, get, delete, logs, audit, describe.
 //!
 //! Sans-IO: [`run`] takes parsed arguments, a [`Client`] and a file reader, and
 //! returns the text to print. The `fleetr` binary owns stdin/stdout and the network.
@@ -105,6 +105,21 @@ pub enum Command {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// Show one object with the audit history that led to its state.
+    Describe {
+        #[arg(value_parser = parse_kind)]
+        kind: Kind,
+        name: String,
+        /// Show only the last N events.
+        #[arg(long, value_name = "N", default_value_t = DEFAULT_DESCRIBE_EVENTS, conflicts_with = "all_events")]
+        events: usize,
+        /// Show every event instead of the last `--events`.
+        #[arg(long)]
+        all_events: bool,
+        /// Hide events whose reason is exactly this (repeatable), e.g. `lease`.
+        #[arg(long = "exclude-reason", value_name = "REASON")]
+        exclude_reason: Vec<String>,
+    },
     /// Show a Pod's container output.
     Logs { pod: String },
     /// Show who changed what and why.
@@ -121,6 +136,9 @@ pub enum Command {
         follow: bool,
     },
 }
+
+/// How many audit events `describe` shows unless told otherwise.
+const DEFAULT_DESCRIBE_EVENTS: usize = 20;
 
 #[derive(Debug)]
 pub enum Error {
@@ -418,6 +436,42 @@ pub fn run(
                 format!("node/{node} unchanged\n")
             })
         }
+        Command::Describe {
+            kind,
+            ref name,
+            events,
+            all_events,
+            ref exclude_reason,
+        } => {
+            let obj = match client.get(kind, name, None) {
+                Ok(o) => Some(o),
+                Err(Error::Api(ApiError::NotFound)) => None,
+                Err(e) => return Err(e),
+            };
+            let mut history = client.audit(None)?;
+            history.retain(|e| e.kind == kind && e.name == *name);
+            drop_excluded(&mut history, exclude_reason);
+            // A gone object with no history is a plain NotFound; with history, the
+            // history is the answer (that is when describe is most useful).
+            if obj.is_none() && history.is_empty() {
+                return Err(Error::Api(ApiError::NotFound));
+            }
+            let total = history.len();
+            let shown = if all_events { total } else { events.min(total) };
+            let omitted = total - shown;
+            history.drain(..omitted);
+            Ok(match cli.output {
+                Output::Json => pretty(&json!({
+                    "kind": kind_name(kind),
+                    "name": name,
+                    "found": obj.is_some(),
+                    "object": obj,
+                    "events": history.iter().map(event_json).collect::<Vec<_>>(),
+                    "eventsOmitted": omitted,
+                })),
+                Output::Table => describe_table(kind, name, obj.as_ref(), &history, omitted),
+            })
+        }
         Command::Logs { ref pod } => client.logs(pod),
         Command::Audit {
             from_rev,
@@ -429,18 +483,23 @@ pub fn run(
             }
             let mut events = client.audit(from_rev)?;
             // Client-side filter; the API does not need to change for this.
-            events.retain(|e| {
-                e.audit
-                    .reason
-                    .as_deref()
-                    .is_none_or(|r| !exclude_reason.iter().any(|x| x == r))
-            });
+            drop_excluded(&mut events, exclude_reason);
             Ok(match cli.output {
                 Output::Json => pretty(&Value::Array(events.iter().map(event_json).collect())),
                 Output::Table => audit_table(&events),
             })
         }
     }
+}
+
+/// Remove events whose reason is exactly one of `exclude` (shared by `audit` and `describe`).
+fn drop_excluded(events: &mut Vec<Event>, exclude: &[String]) {
+    events.retain(|e| {
+        e.audit
+            .reason
+            .as_deref()
+            .is_none_or(|r| !exclude.iter().any(|x| x == r))
+    });
 }
 
 fn streaming_only(what: &str) -> Error {
@@ -800,6 +859,61 @@ fn event_json(e: &Event) -> Value {
         "actor": e.audit.actor,
         "reason": e.audit.reason,
     })
+}
+
+/// `describe` as text: header, the kind's table columns (minus name and revision, which the
+/// header carries) one per line, then the events oldest-first.
+fn describe_table(
+    kind: Kind,
+    name: &str,
+    obj: Option<&Value>,
+    events: &[Event],
+    omitted: usize,
+) -> String {
+    let id = format!("{}/{name}", kind_name(kind));
+    let mut out = match obj {
+        Some(o) => format!(
+            "{id}  (resourceVersion {})\n",
+            cell(o, "/metadata/resourceVersion")
+        ),
+        None => match events.last() {
+            Some(e) if e.event_type == EventType::Delete => format!(
+                "{id}  (deleted at revision {} by {}; showing history)\n",
+                e.rev, e.audit.actor
+            ),
+            _ => format!("{id}  (not found; showing history)\n"),
+        },
+    };
+    if let Some(o) = obj {
+        for (head, ptr) in columns(kind) {
+            if !matches!(*ptr, "/metadata/name" | "/metadata/resourceVersion") {
+                out += &format!("{head}: {}\n", cell(o, ptr));
+            }
+        }
+    }
+    out += "Events:\n";
+    if events.is_empty() {
+        out += "  <none> (no audit history: written before auditing, compacted, or filtered out)\n";
+        return out;
+    }
+    if omitted > 0 {
+        out += &format!("  ({omitted} older events not shown; use --events N or --all-events)\n");
+    }
+    let rows = events
+        .iter()
+        .map(|e| {
+            vec![
+                e.rev.to_string(),
+                event_type(e).into(),
+                e.audit.actor.clone(),
+                e.audit.reason.clone().unwrap_or_default(),
+            ]
+        })
+        .collect();
+    for line in table(&["REV", "TYPE", "ACTOR", "REASON"], rows).lines() {
+        out += &format!("  {line}\n");
+    }
+    out
 }
 
 fn audit_table(events: &[Event]) -> String {
