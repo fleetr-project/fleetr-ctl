@@ -71,6 +71,35 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Check a manifest (KCL `*.k`, otherwise JSON) without a cluster or credentials.
+    ///
+    /// Evaluates the manifest and applies the client-side checks `apply` makes before
+    /// writing (known kind, known fields, the resource's own validation rules), then
+    /// prints one `kind/name ok` line per object. Every invalid object is reported.
+    /// This checks the manifest only: rules that need the cluster (cross-object
+    /// checks, admission, conflicts) are still enforced by the server at `apply`.
+    Validate {
+        /// Manifest path ("-" for stdin, read as JSON).
+        #[arg(short, long)]
+        file: String,
+        /// KCL option, readable with `option("NAME")` (repeatable).
+        #[arg(short = 'D', value_name = "NAME=VALUE")]
+        define: Vec<String>,
+    },
+    /// Print the canonical objects a manifest produces, without a cluster or credentials.
+    ///
+    /// Prints the objects exactly as `apply` would send them (defaults filled, `kind`
+    /// included) as one JSON array with sorted keys, so the output can be diffed in CI
+    /// and fed back to `apply -f -`. `-o` has no effect: the output is always JSON.
+    /// Like `validate`, this is manifest-side only; the server still validates at `apply`.
+    Render {
+        /// Manifest path ("-" for stdin, read as JSON).
+        #[arg(short, long)]
+        file: String,
+        /// KCL option, readable with `option("NAME")` (repeatable).
+        #[arg(short = 'D', value_name = "NAME=VALUE")]
+        define: Vec<String>,
+    },
     /// Show one object, or all objects of a kind.
     Get {
         #[arg(value_parser = parse_kind)]
@@ -336,26 +365,18 @@ pub fn run(
             reason.as_deref(),
         )
     };
+    if is_offline(&cli) {
+        return run_offline(&cli, read_file);
+    }
     match cli.command {
+        Command::Validate { .. } | Command::Render { .. } => unreachable!("handled offline"),
         Command::Apply {
             ref file,
             ref define,
             ref reason,
             dry_run,
         } => {
-            let text = read_file(file).map_err(|e| Error::Manifest(format!("{file}: {e}")))?;
-            let items = if file.ends_with(".k") {
-                kcl::eval(file, &text, define)?
-            } else if !define.is_empty() {
-                return Err(Error::Manifest(
-                    "-D only applies to KCL (*.k) manifests".into(),
-                ));
-            } else {
-                match serde_json::from_str(&text).map_err(|e| Error::Manifest(e.to_string()))? {
-                    Value::Array(items) => items,
-                    obj => vec![obj],
-                }
-            };
+            let items = load_manifest(file, define, read_file)?;
             if dry_run {
                 return plan_apply(client, items, &audit(reason.clone()), cli.output);
             }
@@ -575,6 +596,99 @@ fn mutate_field(
     *field = value;
     client.update(kind, obj, audit)?;
     Ok(true)
+}
+
+/// Read and evaluate a manifest: KCL `*.k` with `-D` defines, otherwise one JSON object
+/// or an array of them. Shared by `apply`, `validate` and `render`.
+fn load_manifest(
+    file: &str,
+    define: &[String],
+    read_file: &mut dyn FnMut(&str) -> std::io::Result<String>,
+) -> Result<Vec<Value>, Error> {
+    let text = read_file(file).map_err(|e| Error::Manifest(format!("{file}: {e}")))?;
+    if file.ends_with(".k") {
+        return kcl::eval(file, &text, define);
+    }
+    if !define.is_empty() {
+        return Err(Error::Manifest(
+            "-D only applies to KCL (*.k) manifests".into(),
+        ));
+    }
+    Ok(
+        match serde_json::from_str(&text).map_err(|e| Error::Manifest(e.to_string()))? {
+            Value::Array(items) => items,
+            obj => vec![obj],
+        },
+    )
+}
+
+/// True for commands that never need a server: the caller must not build a [`Client`]
+/// (or look for credentials) for them and should call [`run_offline`] instead.
+pub fn is_offline(cli: &Cli) -> bool {
+    matches!(
+        cli.command,
+        Command::Validate { .. } | Command::Render { .. }
+    )
+}
+
+/// Run `validate` or `render`. Takes no [`Client`], so it cannot touch the network.
+/// Any other command is an error.
+pub fn run_offline(
+    cli: &Cli,
+    read_file: &mut dyn FnMut(&str) -> std::io::Result<String>,
+) -> Result<String, Error> {
+    match &cli.command {
+        Command::Validate { file, define } => {
+            let items = load_manifest(file, define, read_file)?;
+            validate_items(items)
+        }
+        Command::Render { file, define } => {
+            let items = load_manifest(file, define, read_file)?;
+            let objs = parse_objects(items)?;
+            let rendered: Vec<Value> = objs
+                .into_iter()
+                .map(|(kind, mut obj)| {
+                    obj["kind"] = Value::String(format!("{kind:?}"));
+                    obj
+                })
+                .collect();
+            Ok(pretty(&Value::Array(rendered)))
+        }
+        _ => Err(Error::Manifest(
+            "this command needs a server connection".into(),
+        )),
+    }
+}
+
+/// Check every object the way `apply --dry-run` does, but keep going after a failure so
+/// one run reports all of them.
+fn validate_items(items: Vec<Value>) -> Result<String, Error> {
+    let mut out = String::new();
+    let mut failures = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        let label = match (item.get("kind"), item.pointer("/metadata/name")) {
+            (Some(Value::String(k)), Some(Value::String(n))) => {
+                format!("{}/{n}", k.to_ascii_lowercase())
+            }
+            _ => format!("object {i}"),
+        };
+        let checked = parse_objects(vec![item]).and_then(|objs| {
+            objs.iter()
+                .try_for_each(|(kind, obj)| client::validate(*kind, obj))
+        });
+        match checked {
+            Ok(()) => out += &format!("{label} ok\n"),
+            Err(e) => failures.push(format!("{label}: {e}")),
+        }
+    }
+    if failures.is_empty() {
+        return Ok(out);
+    }
+    Err(Error::Manifest(format!(
+        "{} invalid object(s):\n  {}",
+        failures.len(),
+        failures.join("\n  ")
+    )))
 }
 
 /// Create missing objects, update changed ones (keeping their server-set status).
