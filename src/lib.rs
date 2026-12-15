@@ -757,7 +757,8 @@ fn merge_existing(kind: Kind, obj: &mut Value, existing: &Value) {
         obj["status"] = status.clone();
     }
     // The scheduler binds a Pod by setting spec.nodeName; a manifest that leaves
-    // it unset must not unbind the Pod. A manifest naming a node overwrites it.
+    // it unset must not unbind the Pod. A manifest naming a different node is rejected
+    // by the server (spec.nodeName changes only through bind).
     if kind == Kind::Pod && obj["spec"]["nodeName"].is_null() {
         obj["spec"]["nodeName"] = existing["spec"]["nodeName"].clone();
     }
