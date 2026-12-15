@@ -1465,6 +1465,13 @@ fn describe_caps_events_and_honours_the_overrides() {
         out.split("Events:\n").nth(1).unwrap().lines().count(),
         1 + 1 + 20
     );
+    // The override shows every row (25), not just the default 20.
+    let out = ok(&mut c, "describe deployment web --all-events", "");
+    assert!(!out.contains("not shown"), "{out}");
+    assert_eq!(
+        out.split("Events:\n").nth(1).unwrap().lines().count(),
+        1 + 25
+    );
     let out = ok(&mut c, "describe deployment web --exclude-reason tick", "");
     assert!(!out.contains("tick") && out.contains("launch"), "{out}");
 }
@@ -1565,6 +1572,20 @@ fn describe_events_zero_still_reports_omitted_history_and_deleter() {
     );
     assert!(
         out.contains("(4 older events not shown") && !out.contains("<none>"),
+        "{out}"
+    );
+    // History that exists but is entirely filtered out is not "not found".
+    let out = ok(
+        &mut c,
+        "describe deployment web --exclude-reason launch --exclude-reason scale-up --exclude-reason ready --exclude-reason cleanup",
+        "",
+    );
+    assert!(
+        out.starts_with("deployment/web  (deleted at revision 4 by carol;"),
+        "{out}"
+    );
+    assert!(
+        out.contains("<none>") && out.contains("filtered out"),
         "{out}"
     );
     // Hiding the delete row by reason must not hide who deleted the object.
