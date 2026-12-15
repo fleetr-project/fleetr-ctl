@@ -7,6 +7,7 @@
 //! resource form plus a top-level `kind` field. The server re-validates both.
 
 pub mod client;
+pub mod config;
 pub mod kcl;
 mod stream;
 
@@ -18,13 +19,25 @@ use std::fmt;
 pub use stream::{is_streaming, stream, Flow};
 
 #[derive(clap::Parser, Debug)]
-#[command(name = "ctl", about = "Command-line client")]
+#[command(
+    name = "ctl",
+    about = "Command-line client",
+    after_long_help = "Connection settings (server, credentials, identity, actor) resolve per field, highest first:\n  1. explicit flags (--server, --creds, --identity, --as)\n  2. environment: FLEETR_SERVER (comma-separated), FLEETR_CREDS, FLEETR_IDENTITY, FLEETR_CONTEXT, FLEETR_CONFIG\n  3. the selected context of the config file\n  4. built-in defaults (actor `anonymous`)\n\nThe config file is TOML at $XDG_CONFIG_HOME/fleetr/config.toml (else ~/.config/fleetr/config.toml), or --config / FLEETR_CONFIG. It holds paths and addresses only, never secrets. The context is --context, else FLEETR_CONTEXT, else `current-context` in the file."
+)]
 pub struct Cli {
-    /// Who is making the change (recorded in the audit log).
+    /// Who is making the change (recorded in the audit log). Default: the context's
+    /// `actor`, else `anonymous`.
     // shortcut: the actor is self-declared; take it from the mTLS client
     // certificate once the HTTPS transport exists (fleetr-api#3).
-    #[arg(long = "as", global = true, default_value = "anonymous")]
-    pub actor: String,
+    #[arg(long = "as", global = true)]
+    pub actor: Option<String>,
+    /// Named connection context from the config file (see `config`). Resolution is
+    /// done by the caller with [`config::resolve`]; `run` does not read it.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub context: Option<String>,
+    /// Config file path (default: `$XDG_CONFIG_HOME/fleetr/config.toml`).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<String>,
     /// Output format.
     #[arg(short, long, global = true, value_enum, default_value_t = Output::Table)]
     pub output: Output,
@@ -192,6 +205,7 @@ impl fmt::Display for Error {
                     "outcome unknown: the write may or may not have applied; re-read the object and retry if needed"
                 ),
                 ApiError::Corrupt(m) => write!(f, "corrupt stored object: {m}"),
+                ApiError::Rejected(m) => write!(f, "rejected by the server: {m}"),
             },
         }
     }
@@ -314,7 +328,12 @@ pub fn run(
     client: &mut dyn Client,
     read_file: &mut dyn FnMut(&str) -> std::io::Result<String>,
 ) -> Result<String, Error> {
-    let audit = |reason: Option<String>| Audit::new(&cli.actor, reason.as_deref());
+    let audit = |reason: Option<String>| {
+        Audit::new(
+            cli.actor.as_deref().unwrap_or(config::DEFAULT_ACTOR),
+            reason.as_deref(),
+        )
+    };
     match cli.command {
         Command::Apply {
             ref file,

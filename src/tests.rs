@@ -1613,3 +1613,37 @@ fn describe_ignores_events_of_other_kinds_with_the_same_name() {
         1 + 3
     );
 }
+
+#[test]
+fn actor_defaults_to_anonymous_and_flag_overrides() {
+    // No `--as` and no config: the audit actor is the built-in default.
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", DEPLOY);
+    let who = ok(&mut c, "audit", "");
+    assert!(who.contains("anonymous"), "{who}");
+    let mut c = InProcess::default();
+    ok(&mut c, "--as riya apply -f m", DEPLOY);
+    let who = ok(&mut c, "audit", "");
+    assert!(who.contains("riya") && !who.contains("anonymous"), "{who}");
+}
+
+#[test]
+fn connection_flags_parse_as_global_options() {
+    let cli = Cli::try_parse_from([
+        "ctl",
+        "get",
+        "pod",
+        "--context",
+        "lab",
+        "--config",
+        "/c.toml",
+    ])
+    .unwrap();
+    assert_eq!(cli.context.as_deref(), Some("lab"));
+    assert_eq!(cli.config.as_deref(), Some("/c.toml"));
+    let help = Cli::command().render_long_help().to_string();
+    assert!(
+        help.contains("FLEETR_SERVER") && help.contains("explicit flags"),
+        "{help}"
+    );
+}
