@@ -1673,3 +1673,192 @@ fn context_actor_reaches_the_audit_entry_through_run() {
     });
     assert!(who.contains("riya") && !who.contains("labuser"), "{who}");
 }
+
+// ---- validate / render (fleetr-ctl#27) ----
+
+const KCL_WEB: &str = r#"
+replicas = option("replicas") or 2
+web = Deployment {
+    kind = "Deployment"
+    metadata.name = "web"
+    spec = {
+        replicas = int(replicas)
+        selector = {app = "web"}
+        template = {
+            labels = {app = "web"}
+            spec.containers = [{name = "app", image = "oci:/img"}]
+        }
+    }
+}
+"#;
+
+/// A client that fails the test on any use: proves validate/render never touch a cluster.
+struct NoCluster;
+impl Client for NoCluster {
+    fn get(&self, _: Kind, _: &str, _: Option<u64>) -> Result<Value, Error> {
+        panic!("client used")
+    }
+    fn list(&self, _: Kind, _: Option<u64>) -> Result<Vec<Value>, Error> {
+        panic!("client used")
+    }
+    fn create(&mut self, _: Kind, _: Value, _: Audit) -> Result<Value, Error> {
+        panic!("client used")
+    }
+    fn update(&mut self, _: Kind, _: Value, _: Audit) -> Result<Value, Error> {
+        panic!("client used")
+    }
+    fn delete(&mut self, _: Kind, _: &str, _: Audit) -> Result<u64, Error> {
+        panic!("client used")
+    }
+    fn revision_at_time(&self, _: u64) -> Result<u64, Error> {
+        panic!("client used")
+    }
+    fn audit(&self, _: Option<u64>) -> Result<Vec<Event>, Error> {
+        panic!("client used")
+    }
+    fn logs(&self, _: &str) -> Result<String, Error> {
+        panic!("client used")
+    }
+}
+
+fn offline(args: &str, manifest: &str) -> Result<String, Error> {
+    let cli = Cli::try_parse_from(std::iter::once("ctl").chain(args.split_whitespace()))
+        .map_err(|e| Error::Manifest(e.to_string()))?;
+    assert!(is_offline(&cli));
+    run_offline(&cli, &mut |_| Ok(manifest.to_string()))
+}
+
+#[test]
+fn validate_and_render_never_use_a_client() {
+    for args in ["validate -f m", "render -f m"] {
+        let cli =
+            Cli::try_parse_from(std::iter::once("ctl").chain(args.split_whitespace())).unwrap();
+        // Through `run` too: the panicking client proves it is never called.
+        run(cli, &mut NoCluster, &mut |_| Ok(DEPLOY.to_string())).unwrap();
+    }
+    let get = Cli::try_parse_from(["ctl", "get", "pod"]).unwrap();
+    assert!(!is_offline(&get));
+    assert!(run_offline(&get, &mut |_| Ok(String::new())).is_err());
+}
+
+#[test]
+fn validate_json_and_kcl_print_one_ok_line_per_object() {
+    assert_eq!(
+        offline("validate -f m", DEPLOY).unwrap(),
+        "deployment/web ok\n"
+    );
+    assert_eq!(
+        offline("validate -f m.k", KCL_WEB).unwrap(),
+        "deployment/web ok\n"
+    );
+    let two = format!(
+        "[{DEPLOY}, {}]",
+        DEPLOY
+            .replace("\"web\"", "\"api\"")
+            .replace("\"app\":\"api\"", "\"app\":\"web\"")
+    );
+    assert_eq!(
+        offline("validate -f m", &two).unwrap(),
+        "deployment/web ok\ndeployment/api ok\n"
+    );
+}
+
+#[test]
+fn validate_reports_every_failure_and_applies_resource_rules() {
+    let no_kind = DEPLOY.replace(r#""kind":"Deployment","#, "");
+    let unknown_field = DEPLOY.replace(r#""replicas""#, r#""replica":1,"replicas""#);
+    let bad_kind = DEPLOY.replace("Deployment", "Service");
+    let no_name = DEPLOY.replace(r#""name":"web""#, r#""name":"""#);
+    for m in [&no_kind, &unknown_field, &bad_kind, &no_name] {
+        let err = offline("validate -f m", m).unwrap_err().to_string();
+        assert!(err.contains("1 invalid object(s)"), "{err}");
+    }
+    // Two bad objects and one good one: both failures are listed, nothing is hidden.
+    let mixed = format!("[{unknown_field}, {DEPLOY}, {no_name}]");
+    let err = offline("validate -f m", &mixed).unwrap_err().to_string();
+    assert!(err.contains("2 invalid object(s)"), "{err}");
+    assert!(err.contains("unknown field"), "{err}");
+    assert!(
+        err.contains("object 0") || err.contains("deployment/web"),
+        "{err}"
+    );
+    // Empty and unparsable manifests fail too.
+    assert_eq!(offline("validate -f m", "[]").unwrap(), "");
+    assert!(offline("validate -f m", "not json").is_err());
+}
+
+#[test]
+fn validate_kcl_type_error_is_located_and_empty_manifest_fails() {
+    let bad = KCL_WEB.replace("replicas = int(replicas)", "replicas = \"two\"");
+    let err = offline("validate -f m.k", &bad).unwrap_err().to_string();
+    assert!(err.contains("m.k"), "error must name the manifest: {err}");
+    let err = offline("validate -f m.k", "x = 1\n")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no objects"), "{err}");
+    let err = offline("validate -f m -D a=b", DEPLOY)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("-D only applies"), "{err}");
+}
+
+#[test]
+fn render_prints_canonical_objects_and_defines_change_the_output() {
+    let two = offline("render -f m.k -D replicas=2", KCL_WEB).unwrap();
+    let five = offline("render -f m.k -D replicas=5", KCL_WEB).unwrap();
+    let v2: Value = serde_json::from_str(&two).unwrap();
+    let v5: Value = serde_json::from_str(&five).unwrap();
+    assert_eq!(v2[0]["kind"], "Deployment");
+    assert_eq!(v2[0]["spec"]["replicas"], 2);
+    assert_eq!(v5[0]["spec"]["replicas"], 5);
+    // Defaults are filled in: the rendered object has more than the manifest said.
+    assert!(v2[0]["metadata"].get("resourceVersion").is_some(), "{two}");
+    // Deterministic: byte-identical on a second run, and -o does not change it.
+    assert_eq!(
+        two,
+        offline("render -f m.k -D replicas=2", KCL_WEB).unwrap()
+    );
+    assert_eq!(
+        two,
+        offline("-o json render -f m.k -D replicas=2", KCL_WEB).unwrap()
+    );
+}
+
+#[test]
+fn rendered_output_round_trips_through_apply_unchanged() {
+    let rendered = offline("render -f m", DEPLOY).unwrap();
+    // Rendering the rendered output is a fixpoint.
+    assert_eq!(offline("render -f m", &rendered).unwrap(), rendered);
+    // Applying the manifest and applying its render give the same stored object.
+    let mut a = InProcess::default();
+    let mut b = InProcess::default();
+    ok(&mut a, "apply -f m", DEPLOY);
+    ok(&mut b, "apply -f m", &rendered);
+    assert_eq!(
+        a.get(Kind::Deployment, "web", None).unwrap(),
+        b.get(Kind::Deployment, "web", None).unwrap()
+    );
+    assert_eq!(
+        ok(&mut b, "apply -f m", DEPLOY),
+        "deployment/web unchanged\n"
+    );
+}
+
+#[test]
+fn help_states_the_client_side_boundary() {
+    let help = Cli::command().render_long_help().to_string();
+    let mut cmd = Cli::command();
+    for name in ["validate", "render"] {
+        let sub = cmd
+            .find_subcommand_mut(name)
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(
+            sub.contains("server"),
+            "{name} help must mention the server: {sub}"
+        );
+        assert!(sub.contains("manifest"), "{name}: {sub}");
+    }
+    assert!(help.contains("validate") && help.contains("render"));
+}
