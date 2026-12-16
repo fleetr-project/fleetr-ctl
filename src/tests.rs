@@ -531,6 +531,12 @@ fn expired_write_tells_the_user_to_re_read() {
     assert!(msg.contains("re-read"), "{msg}");
 }
 
+#[test]
+fn io_error_shows_the_underlying_message() {
+    let msg = Error::Api(ApiError::Io("audit segment: disk full".to_string())).to_string();
+    assert_eq!(msg, "io error: audit segment: disk full");
+}
+
 /// Evaluate `text` under the real path of a file that exists on disk, as
 /// `fleetr ctl apply -f m.k` does. The current directory is not changed.
 fn eval_real_file(text: &str) -> Result<Vec<serde_json::Value>, Error> {

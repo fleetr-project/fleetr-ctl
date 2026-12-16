@@ -244,6 +244,7 @@ impl fmt::Display for Error {
                     f,
                     "timed out: the write may or may not have applied; re-read the object and retry if needed"
                 ),
+                ApiError::Io(m) => write!(f, "io error: {m}"),
                 ApiError::Corrupt(m) => write!(f, "corrupt stored object: {m}"),
                 ApiError::Rejected(m) => write!(f, "rejected by the server: {m}"),
             },
