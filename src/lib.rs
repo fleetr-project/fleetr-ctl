@@ -793,6 +793,10 @@ fn merge_existing(kind: Kind, obj: &mut Value, existing: &Value) {
     if obj["metadata"]["resourceVersion"] == 0 {
         obj["metadata"]["resourceVersion"] = existing["metadata"]["resourceVersion"].clone();
     }
+    // createRevision is server-owned (fleetr-project/fleetr-api#62): the stored
+    // object carries it, a manifest normally does not, and writer values are
+    // ignored, so carry the stored value or every re-apply looks like a change.
+    obj["metadata"]["createRevision"] = existing["metadata"]["createRevision"].clone();
 }
 
 /// Write one object; returns its result line.
