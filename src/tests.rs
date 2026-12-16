@@ -733,6 +733,49 @@ fn apply_evaluates_several_kcl_files_as_one_manifest() {
     assert_eq!(c.api.current_revision(), 1);
 }
 
+/// A manifest importing `fleetr` and a sibling `helper` package.
+fn sibling_manifest() -> String {
+    WEB_IMPORTED
+        .replace("import fleetr\n", "import fleetr\nimport helper\n")
+        .replace("replicas = 2", "replicas = helper.replicas")
+}
+
+#[test]
+fn apply_resolves_sibling_package_imports_beside_the_manifest() {
+    let dir = manifest_dir("sibling");
+    std::fs::create_dir_all(dir.join("helper")).unwrap();
+    std::fs::write(dir.join("helper/helper.k"), "replicas = 7\n").unwrap();
+    let main = dir.join("main.k");
+    // The reader supplies the manifest text; what is on disk at the path is
+    // never evaluated, but the path anchors the sibling import.
+    std::fs::write(&main, "this is not evaluated\n").unwrap();
+    let text = sibling_manifest();
+    let mut c = InProcess::default();
+    let cli = Cli::try_parse_from(["ctl", "apply", "-f", main.to_str().unwrap()]).unwrap();
+    let out = run(cli, &mut c, &mut |path: &str| {
+        assert_eq!(path, main.to_str().unwrap());
+        Ok(text.clone())
+    });
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(out.unwrap(), "deployment/web created\n");
+    let web: Deployment = c.api.get("web", None).unwrap();
+    assert_eq!(web.spec.replicas, 7, "replicas come from helper/helper.k");
+}
+
+#[test]
+fn validate_with_a_missing_sibling_package_fails_with_a_located_error() {
+    let dir = manifest_dir("sibling-missing");
+    let main = dir.join("main.k");
+    std::fs::write(&main, sibling_manifest()).unwrap();
+    let cli = Cli::try_parse_from(["ctl", "validate", "-f", main.to_str().unwrap()]).unwrap();
+    let err = run_offline(&cli, &mut |path: &str| std::fs::read_to_string(path));
+    std::fs::remove_dir_all(&dir).ok();
+    let msg = err.unwrap_err().to_string();
+    assert!(msg.contains("helper"), "error names the package: {msg}");
+    assert!(msg.contains("main.k"), "error names the manifest: {msg}");
+    assert!(!msg.contains("fleetr-virtual"), "{msg}");
+}
+
 /// Deployment `web` written at 1000 ms (replicas 2) and again at 2000 ms (replicas 5).
 fn timed() -> InProcess {
     let mut c = InProcess::default();
