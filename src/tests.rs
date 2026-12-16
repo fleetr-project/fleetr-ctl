@@ -762,6 +762,64 @@ fn apply_resolves_sibling_package_imports_beside_the_manifest() {
     assert_eq!(web.spec.replicas, 7, "replicas come from helper/helper.k");
 }
 
+/// A scratch directory under `target/` (cargo runs tests with the crate
+/// root as cwd), so a manifest inside it has a plain relative path with no
+/// `../` — the spelling whose sibling imports used to miss.
+fn relative_manifest_dir(tag: &str) -> (std::path::PathBuf, String) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let rel = format!("target/fleetr-ctl-{tag}-{}-{n}", std::process::id());
+    let dir = std::path::PathBuf::from(&rel);
+    std::fs::create_dir_all(&dir).unwrap();
+    (dir, rel)
+}
+
+#[test]
+fn apply_resolves_sibling_package_imports_for_a_relative_manifest_path() {
+    // The canonical CLI spelling is relative (`-f main.k`,
+    // `-f manifests/main.k`); the evaluator anchors a relative filename at
+    // its work_dir (the schema package cache), not the cwd, so the path
+    // must be absolutised before evaluation. No chdir: tests run in
+    // parallel, and a `../`-laden path would resolve from the cache
+    // directory by depth coincidence and pin nothing.
+    let (dir, rel_dir) = relative_manifest_dir("sibling-relative");
+    std::fs::create_dir_all(dir.join("helper")).unwrap();
+    std::fs::write(dir.join("helper/helper.k"), "replicas = 7\n").unwrap();
+    std::fs::write(dir.join("main.k"), "this is not evaluated\n").unwrap();
+    let rel = format!("{rel_dir}/main.k");
+    let text = sibling_manifest();
+    let mut c = InProcess::default();
+    let cli = Cli::try_parse_from(["ctl", "apply", "-f", &rel]).unwrap();
+    let out = run(cli, &mut c, &mut |path: &str| {
+        assert_eq!(path, rel);
+        Ok(text.clone())
+    });
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(out.unwrap(), "deployment/web created\n");
+    let web: Deployment = c.api.get("web", None).unwrap();
+    assert_eq!(web.spec.replicas, 7, "replicas come from helper/helper.k");
+}
+
+#[test]
+fn validate_with_a_missing_sibling_names_the_relative_path_as_given() {
+    // Absolutising for the evaluator must not leak the absolute form into
+    // error locations: they name the file as given on the command line.
+    let (dir, rel_dir) = relative_manifest_dir("sibling-relative-missing");
+    std::fs::write(dir.join("main.k"), sibling_manifest()).unwrap();
+    let rel = format!("{rel_dir}/main.k");
+    let cli = Cli::try_parse_from(["ctl", "validate", "-f", &rel]).unwrap();
+    let err = run_offline(&cli, &mut |path: &str| std::fs::read_to_string(path));
+    std::fs::remove_dir_all(&dir).ok();
+    let msg = err.unwrap_err().to_string();
+    assert!(msg.contains("helper"), "error names the package: {msg}");
+    assert!(msg.contains(&rel), "error names the path as given: {msg}");
+    let abs = std::env::current_dir().unwrap().join(&rel);
+    assert!(
+        !msg.contains(abs.to_str().unwrap()),
+        "error must not leak the absolutised path: {msg}"
+    );
+}
+
 #[test]
 fn validate_with_a_missing_sibling_package_fails_with_a_located_error() {
     let dir = manifest_dir("sibling-missing");

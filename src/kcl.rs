@@ -209,12 +209,23 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
             pkg_path: root.join("fleetr").display().to_string(),
         }];
         if sources.iter().all(|s| s.path.is_some()) {
-            // Real paths with supplied text: locations name the files as
-            // given, sibling imports resolve relative to each manifest, and
-            // the supplied text is evaluated even when it differs from disk
-            // (probed against kcl v0.13.3; the caller owns reading).
+            // Real paths with supplied text: sibling imports resolve
+            // relative to each manifest, and the supplied text is evaluated
+            // even when it differs from disk (probed against kcl v0.13.3;
+            // the caller owns reading). The evaluator anchors a relative
+            // filename at `work_dir` (the schema package cache), not the
+            // process cwd, so `-f main.k` would miss its sibling packages:
+            // absolutise before handing it over, and relabel the absolute
+            // form back so error locations name the file as given.
             for s in sources {
-                exec.k_filename_list.push(s.display.clone());
+                let path = s.path.as_deref().expect("checked above");
+                let absolute = std::path::absolute(path)
+                    .map_err(|e| Error::Manifest(format!("{}: {e}", s.display)))?;
+                let name = absolute.display().to_string();
+                if name != s.display {
+                    relabels.push((name.clone(), s.display.clone()));
+                }
+                exec.k_filename_list.push(name);
                 exec.k_code_list.push(s.code.clone());
             }
         } else {
