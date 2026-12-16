@@ -2,9 +2,13 @@
 //!
 //! Sans-IO: [`run`] takes parsed arguments, a [`Client`] and a file reader, and
 //! returns the text to print. The `fleetr` binary owns stdin/stdout and the network.
+//! The one exception is KCL evaluation (see [`kcl`]): the evaluator reads sibling
+//! packages imported beside a manifest from disk and materialises the generated
+//! schema package in a cache directory.
 //! Manifests are KCL files (`*.k`, evaluated against the generated `fleetr.k`
-//! schema, see [`kcl`]; several `-f` files evaluate as one program, and a file
-//! may `import fleetr` instead of using the schema names unqualified) or one
+//! schema, see [`kcl`]; several `-f` files evaluate as one program, a file
+//! may `import fleetr` instead of using the schema names unqualified, and in
+//! that form it may import sibling packages beside the manifest) or one
 //! JSON object (or an array of them) in the canonical resource form plus a
 //! top-level `kind` field. The server re-validates both.
 
@@ -621,12 +625,15 @@ fn load_manifest(
         for file in files {
             texts.push(read_file(file).map_err(|e| Error::Manifest(format!("{file}: {e}")))?);
         }
-        let sources: Vec<(&str, &str)> = files
+        // The reader supplies the text; the real path travels with it so
+        // sibling package imports resolve beside the manifest and error
+        // locations name the files as given.
+        let sources: Vec<(&std::path::Path, &str)> = files
             .iter()
-            .map(String::as_str)
+            .map(|f| std::path::Path::new(f.as_str()))
             .zip(texts.iter().map(String::as_str))
             .collect();
-        return kcl::eval_sources(&sources, define);
+        return kcl::eval_named_files(&sources, define);
     }
     if files.len() != 1 {
         return Err(Error::Manifest(

@@ -12,7 +12,10 @@
 //! working the old way: the schema joins its package in memory and its names
 //! are in scope unqualified. Several files evaluate as one program: top-level
 //! names are shared, and each file that needs schema names imports `fleetr`
-//! itself (KCL imports are per file).
+//! itself (KCL imports are per file). A manifest evaluated under its real
+//! path (see [`eval_named_files`]) may also import sibling packages beside it
+//! (`import helper` with `helper/helper.k` next to the manifest), in the
+//! import form.
 
 use crate::Error;
 use kcl_api::gpyrpc::{Argument, ExecProgramArgs, ExternalPkg};
@@ -56,6 +59,25 @@ pub fn eval_sources(sources: &[(&str, &str)], defines: &[String]) -> Result<Vec<
             display: name.to_string(),
             code: code.to_string(),
             path: None,
+        })
+        .collect();
+    eval_program(&sources, defines)
+}
+
+/// Evaluate manifest texts whose real paths are known, as one program. The
+/// supplied text is what gets evaluated (the caller owns reading it); the
+/// path names the file in error locations and anchors imports of sibling
+/// packages beside the manifest, which the evaluator resolves from disk.
+pub fn eval_named_files(
+    sources: &[(&Path, &str)],
+    defines: &[String],
+) -> Result<Vec<Value>, Error> {
+    let sources: Vec<Source> = sources
+        .iter()
+        .map(|(path, code)| Source {
+            display: path.display().to_string(),
+            code: code.to_string(),
+            path: Some(path.to_path_buf()),
         })
         .collect();
     eval_program(&sources, defines)
@@ -187,9 +209,14 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
             pkg_path: root.join("fleetr").display().to_string(),
         }];
         if sources.iter().all(|s| s.path.is_some()) {
-            // Real files by path: locations and sibling imports are the
-            // evaluator's own, nothing to relabel.
-            exec.k_filename_list = sources.iter().map(|s| s.display.clone()).collect();
+            // Real paths with supplied text: locations name the files as
+            // given, sibling imports resolve relative to each manifest, and
+            // the supplied text is evaluated even when it differs from disk
+            // (probed against kcl v0.13.3; the caller owns reading).
+            for s in sources {
+                exec.k_filename_list.push(s.display.clone());
+                exec.k_code_list.push(s.code.clone());
+            }
         } else {
             for (i, s) in sources.iter().enumerate() {
                 let virtual_name = format!("{VIRTUAL_DIR}/{i}.k");
@@ -200,6 +227,12 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
         }
     } else {
         // Un-imported form: the schema joins the manifest's package in memory.
+        // shortcut: sibling package imports do not resolve in this form (the
+        // virtual names have no directory to resolve against, and giving the
+        // evaluator the real path alongside the virtual schema evaluates to
+        // an empty program, probed against kcl v0.13.3); manifests that import
+        // sibling packages also `import fleetr`. Revisit if the evaluator
+        // learns to anchor in-memory sources at a directory.
         // hypothesis (verified by the `real_path` tests): when the name given
         // to the evaluator exists on disk it is resolved as a real file and
         // the supplied text is not evaluated, giving an empty result.
