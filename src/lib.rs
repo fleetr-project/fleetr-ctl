@@ -28,14 +28,16 @@ pub use stream::{is_streaming, stream, Flow};
 #[command(
     name = "ctl",
     about = "Command-line client",
-    after_long_help = "Connection settings (server, credentials, identity, actor) resolve per field, highest first:\n  1. explicit flags (--server, --creds, --identity, --as)\n  2. environment: FLEETR_SERVER (comma-separated), FLEETR_CREDS, FLEETR_IDENTITY, FLEETR_CONTEXT, FLEETR_CONFIG\n  3. the selected context of the config file\n  4. built-in defaults (actor `anonymous`)\n\nThe config file is TOML at $XDG_CONFIG_HOME/fleetr/config.toml (else ~/.config/fleetr/config.toml), or --config / FLEETR_CONFIG. It holds paths and addresses only, never secrets. The context is --context, else FLEETR_CONTEXT, else `current-context` in the file."
+    after_long_help = "Connection settings (server, credentials, identity) resolve per field, highest first:\n  1. explicit flags (--server, --creds, --identity)\n  2. environment: FLEETR_SERVER (comma-separated), FLEETR_CREDS, FLEETR_IDENTITY, FLEETR_CONTEXT, FLEETR_CONFIG\n  3. the selected context of the config file\n  4. built-in defaults (identity `admin`)\n\nThe config file is TOML at $XDG_CONFIG_HOME/fleetr/config.toml (else ~/.config/fleetr/config.toml), or --config / FLEETR_CONFIG. It holds paths and addresses only, never secrets. The context is --context, else FLEETR_CONTEXT, else `current-context` in the file. The audit actor of a write is the certificate identity (`--identity`): the server stamps it from the mTLS client certificate, so there is no self-declared actor flag."
 )]
 pub struct Cli {
-    /// Who is making the change (recorded in the audit log). Default: the context's
-    /// `actor`, else `anonymous`.
-    // shortcut: the actor is self-declared; take it from the mTLS client
-    // certificate once the HTTPS transport exists (fleetr-api#3).
-    #[arg(long = "as", global = true)]
+    /// Who is making the change (recorded in the audit log): the certificate
+    /// identity the caller acts as, set by the caller (see
+    /// [`config::Settings::apply_to`]), never a user flag. The live server stamps
+    /// the same identity from the mTLS client certificate and ignores any
+    /// client-supplied actor, so a self-declared `--as` could only mislead
+    /// (fleetr-project/fleetr#73). `None` records `anonymous` (in-process only).
+    #[arg(skip)]
     pub actor: Option<String>,
     /// Named connection context from the config file (see `config`). Resolution is
     /// done by the caller with [`config::resolve`]; `run` does not read it.
@@ -227,7 +229,7 @@ impl fmt::Display for Error {
                     let errs: Vec<_> = errs.iter().map(ToString::to_string).collect();
                     write!(f, "invalid: {}", errs.join("; "))
                 }
-                ApiError::MissingActor => write!(f, "an actor is required (--as)"),
+                ApiError::MissingActor => write!(f, "an actor is required (empty certificate identity)"),
                 ApiError::TooOld { compacted } => {
                     write!(
                         f,
@@ -375,7 +377,9 @@ pub fn run(
 ) -> Result<String, Error> {
     let audit = |reason: Option<String>| {
         Audit::new(
-            cli.actor.as_deref().unwrap_or(config::DEFAULT_ACTOR),
+            // No identity stated by the caller: in-process only, since the live
+            // server stamps the certificate identity itself.
+            cli.actor.as_deref().unwrap_or("anonymous"),
             reason.as_deref(),
         )
     };

@@ -7,9 +7,25 @@ const DEPLOY: &str = r#"{"kind":"Deployment","metadata":{"name":"web"},
   "template":{"labels":{"app":"web"},"spec":{"containers":[{"name":"app","image":"oci:/img"}]}}}}"#;
 
 /// Run `args` against `c`; the manifest file "m" holds `manifest`.
+///
+/// `--as NAME` in `args` is test shorthand for the caller stating the certificate
+/// identity it acts as (`Cli.actor`, set by the binary from the resolved identity):
+/// the flag itself was removed, since the live server stamps the identity from the
+/// mTLS certificate (fleetr-project/fleetr#73).
 fn ctl(c: &mut InProcess, args: &str, manifest: &str) -> Result<String, Error> {
-    let cli = Cli::try_parse_from(std::iter::once("ctl").chain(args.split_whitespace()))
+    let mut actor = None;
+    let mut words = Vec::new();
+    let mut it = args.split_whitespace();
+    while let Some(w) = it.next() {
+        match w {
+            "--as" => actor = it.next().map(String::from),
+            _ if w.starts_with("--as=") => actor = Some(w["--as=".len()..].to_string()),
+            _ => words.push(w),
+        }
+    }
+    let mut cli = Cli::try_parse_from(std::iter::once("ctl").chain(words))
         .map_err(|e| Error::Manifest(e.to_string()))?;
+    cli.actor = actor;
     run(cli, c, &mut |path: &str| {
         assert!(path == "m" || path == "m.k", "unexpected path {path}");
         Ok(manifest.to_string())
@@ -1392,18 +1408,13 @@ fn dry_run_sees_an_object_named_twice_like_apply_does() {
 #[test]
 fn dry_run_requires_an_actor_like_apply() {
     let mut c = InProcess::default();
-    for actor in ["--as=", "--as=%20"] {
-        let actor = actor.replace("%20", " ");
+    for actor in ["", " "] {
         let cli = |extra: &str| {
-            let mut args = vec![
-                "ctl".to_string(),
-                actor.clone(),
-                "apply".into(),
-                "-f".into(),
-                "m".into(),
-            ];
+            let mut args = vec!["ctl".to_string(), "apply".into(), "-f".into(), "m".into()];
             args.extend(extra.split_whitespace().map(String::from));
-            Cli::try_parse_from(args).unwrap()
+            let mut cli = Cli::try_parse_from(args).unwrap();
+            cli.actor = Some(actor.to_string());
+            cli
         };
         let mut read = |_: &str| Ok(DEPLOY.to_string());
         let dry = run(cli("--dry-run"), &mut c, &mut read)
@@ -1985,16 +1996,24 @@ fn describe_ignores_events_of_other_kinds_with_the_same_name() {
 }
 
 #[test]
-fn actor_defaults_to_anonymous_and_flag_overrides() {
-    // No `--as` and no config: the audit actor is the built-in default.
+fn actor_defaults_to_anonymous_and_caller_identity_overrides() {
+    // No identity stated by the caller: the in-process audit actor is `anonymous`.
     let mut c = InProcess::default();
     ok(&mut c, "apply -f m", DEPLOY);
     let who = ok(&mut c, "audit", "");
     assert!(who.contains("anonymous"), "{who}");
+    // The caller stating its certificate identity records that identity.
     let mut c = InProcess::default();
     ok(&mut c, "--as riya apply -f m", DEPLOY);
     let who = ok(&mut c, "audit", "");
     assert!(who.contains("riya") && !who.contains("anonymous"), "{who}");
+    // There is no self-declared actor flag: the server stamps the identity.
+    assert!(
+        Cli::try_parse_from(["ctl", "--as", "riya", "get", "pod"]).is_err(),
+        "--as must not parse"
+    );
+    let help = Cli::command().render_long_help().to_string();
+    assert!(!help.contains("--as"), "{help}");
 }
 
 #[test]
@@ -2019,10 +2038,10 @@ fn connection_flags_parse_as_global_options() {
 }
 
 #[test]
-fn context_actor_reaches_the_audit_entry_through_run() {
+fn context_identity_reaches_the_audit_entry_through_run() {
     use crate::config::{resolve, Flags};
     use std::collections::BTreeMap;
-    let cfg = "current-context = \"lab\"\n[contexts.lab]\nserver = \"127.0.0.1:1=n1\"\nactor = \"labuser\"\n";
+    let cfg = "current-context = \"lab\"\n[contexts.lab]\nserver = \"127.0.0.1:1=n1\"\nidentity = \"lab-id\"\n";
     let run_apply = |flags: Flags| {
         let settings = resolve(&flags, &BTreeMap::new(), Some(cfg)).unwrap();
         let mut cli = Cli::try_parse_from(["ctl", "apply", "-f", "m"]).unwrap();
@@ -2033,15 +2052,15 @@ fn context_actor_reaches_the_audit_entry_through_run() {
     };
     let who = run_apply(Flags::default());
     assert!(
-        who.contains("labuser") && !who.contains("anonymous"),
+        who.contains("lab-id") && !who.contains("anonymous"),
         "{who}"
     );
-    // An explicit --as beats the context's actor.
+    // An explicit --identity beats the context's identity, in the audit entry too.
     let who = run_apply(Flags {
-        actor: Some("riya".into()),
+        identity: Some("riya".into()),
         ..Flags::default()
     });
-    assert!(who.contains("riya") && !who.contains("labuser"), "{who}");
+    assert!(who.contains("riya") && !who.contains("lab-id"), "{who}");
 }
 
 // ---- validate / render (fleetr-ctl#27) ----
