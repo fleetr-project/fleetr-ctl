@@ -16,11 +16,14 @@
 //! server = ["10.0.0.1:7000=node-1", "10.0.0.2:7000=node-2"]
 //! creds = "/etc/fleetr/creds"     # directory made by `fleetr pki init` (ca.der, <identity>.leaf)
 //! identity = "admin"              # certificate identity used to talk to the servers
-//! actor = "riya"                  # default for `--as`
 //! ```
 //!
 //! The meaning of each field is the one the `fleetr` binary gives `--server`,
-//! `--creds` and `--identity`. `identity` defaults to [`DEFAULT_IDENTITY`].
+//! `--creds` and `--identity`. `identity` defaults to [`DEFAULT_IDENTITY`]. There is
+//! no `actor` setting: the audit actor of a write is the certificate identity, which
+//! the server stamps from the mTLS client certificate, so a self-declared actor could
+//! never reach the live audit log (fleetr-project/fleetr#73). A stale `actor` key is
+//! an unknown-key error, not silently ignored.
 //!
 //! Sans-IO: [`resolve`] is a pure function of the flags, an environment map and the
 //! config text. The `fleetr` binary supplies the real environment and reads the file
@@ -33,9 +36,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-/// The actor recorded in the audit log when none is configured.
-pub const DEFAULT_ACTOR: &str = "anonymous";
-
 /// The certificate identity used to talk to the servers when none is configured.
 pub const DEFAULT_IDENTITY: &str = "admin";
 
@@ -45,7 +45,6 @@ pub struct Flags {
     pub server: Vec<String>,
     pub creds: Option<String>,
     pub identity: Option<String>,
-    pub actor: Option<String>,
     pub context: Option<String>,
 }
 
@@ -58,7 +57,6 @@ pub struct Settings {
     pub creds: Option<String>,
     /// Certificate identity name; [`DEFAULT_IDENTITY`] when unset.
     pub identity: String,
-    pub actor: String,
     /// The context the file-level values came from, if any.
     pub context: Option<String>,
 }
@@ -117,7 +115,6 @@ struct ContextConfig {
     server: Option<OneOrMany>,
     creds: Option<String>,
     identity: Option<String>,
-    actor: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -175,11 +172,11 @@ impl Settings {
             .collect()
     }
 
-    /// Put the resolved actor on `cli`, so `run` records it in the audit log. An
-    /// explicit `--as` was already folded into the actor by [`resolve`] when the
-    /// caller passed it in [`Flags`].
+    /// Put the resolved certificate identity on `cli` as the audit actor, so the
+    /// in-process path records the same actor the live server stamps from the mTLS
+    /// client certificate.
     pub fn apply_to(&self, cli: &mut crate::Cli) {
-        cli.actor = Some(self.actor.clone());
+        cli.actor = Some(self.identity.clone());
     }
 }
 
@@ -267,12 +264,6 @@ pub fn resolve(
             ctx.and_then(|(_, c)| c.identity.as_ref()),
         )
         .unwrap_or_else(|| DEFAULT_IDENTITY.to_string()),
-        // No environment variable for the actor: it is an audit claim, so it should
-        // be a deliberate flag or a per-context setting.
-        actor: non_empty(flags.actor.as_deref())
-            .or_else(|| non_empty(ctx.and_then(|(_, c)| c.actor.as_deref())))
-            .unwrap_or(DEFAULT_ACTOR)
-            .to_string(),
         context: ctx.map(|(n, _)| n.to_string()),
     })
 }
@@ -299,7 +290,6 @@ current-context = "lab"
 server = ["127.0.0.1:1=n1", "127.0.0.1:2=n2"]
 creds = "lab-creds"
 identity = "lab-id"
-actor = "labuser"
 
 [contexts.prod]
 server = "127.0.0.1:3=n3"
@@ -315,7 +305,6 @@ creds = "prod-creds"
                 server: vec![],
                 creds: None,
                 identity: "admin".into(),
-                actor: "anonymous".into(),
                 context: None
             }
         );
@@ -339,7 +328,7 @@ creds = "prod-creds"
         let s = resolve(&Flags::default(), &env(&[]), Some(CFG)).unwrap();
         assert_eq!(s.server, ["127.0.0.1:1=n1", "127.0.0.1:2=n2"]);
         assert_eq!(s.creds.as_deref(), Some("lab-creds"));
-        assert_eq!(s.actor, "labuser");
+        assert_eq!(s.identity, "lab-id");
         assert_eq!(s.context.as_deref(), Some("lab"));
     }
 
@@ -387,10 +376,6 @@ creds = "prod-creds"
         )
         .unwrap();
         assert_eq!(s.server, ["127.0.0.1:3=n3"]);
-        assert_eq!(
-            s.actor, "anonymous",
-            "prod sets no actor, and lab's must not leak"
-        );
         assert_eq!(
             s.identity, "admin",
             "fields are not inherited from current-context; the default applies"
@@ -440,6 +425,14 @@ creds = "prod-creds"
             .to_string();
         assert!(msg.contains("token") && msg.contains("line 3"), "{msg}");
         assert!(!msg.contains("secret"), "values must not be echoed: {msg}");
+
+        // A stale `actor` key (removed: the audit actor is the certificate identity)
+        // is an unknown-key error, never silently ignored.
+        let stale = "[contexts.lab]\nactor = \"labuser\"\n";
+        let msg = resolve(&Flags::default(), &env(&[]), Some(stale))
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("actor"), "{msg}");
 
         let top = "colour = 1\n";
         let msg = resolve(&Flags::default(), &env(&[]), Some(top))
