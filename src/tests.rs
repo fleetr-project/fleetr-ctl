@@ -1752,6 +1752,39 @@ fn logs_follow_aligns_a_sliding_capped_snapshot_without_repeating_lines() {
 }
 
 #[test]
+fn logs_follow_aligns_the_first_truncation_transition_without_repeating_lines() {
+    // The snapshot crosses the cap for the first time: it gains the truncation marker
+    // line that `seen` does not have, plus the tail and the new lines. Only the new
+    // lines print; the capped snapshot is not re-shown behind a resync marker.
+    let marker = "[fleetr: older log output truncated]\n";
+    let c = pod_with_logs("l1\nl2\nl3\nl4\nl5\nl6\n");
+    let steps: Vec<Step> = vec![Box::new(move |c: &mut InProcess| {
+        c.logs
+            .insert("p".into(), format!("{marker}l3\nl4\nl5\nl6\nl7\n"));
+    })];
+    let (out, r) = streamed(c, "logs p -f", steps);
+    r.unwrap();
+    assert_eq!(out.concat(), "l1\nl2\nl3\nl4\nl5\nl6\nl7\n");
+}
+
+#[test]
+fn logs_follow_prints_nothing_when_the_snapshot_is_a_pure_suffix() {
+    // Retention dropped older output and nothing new was written between polls: the
+    // current body is exactly a suffix of what was shown, so nothing prints — no
+    // resync marker and no re-show of lines already on screen.
+    let marker = "[fleetr: older log output truncated]\n";
+    let initial = format!("{marker}l1\nl2\nl3\nl4\nl5\nl6\n");
+    let c = pod_with_logs(&initial);
+    let steps: Vec<Step> = vec![Box::new(move |c: &mut InProcess| {
+        c.logs
+            .insert("p".into(), format!("{marker}l3\nl4\nl5\nl6\n"));
+    })];
+    let (out, r) = streamed(c, "logs p -f", steps);
+    r.unwrap();
+    assert_eq!(out.concat(), initial);
+}
+
+#[test]
 fn logs_follow_says_so_and_reshows_output_that_does_not_extend_what_was_shown() {
     // A container restart replaces the output: no silent drop, no silent repeat.
     let c = pod_with_logs("old boot\nready\n");
