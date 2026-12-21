@@ -283,16 +283,28 @@ fn follow_logs(
 
 /// The part of `current` not already shown in `seen`, when it can be identified: the
 /// suffix when `current` extends `seen`, or the suffix after a tail overlap of at least
-/// half of `seen` (the snapshot cap sliding forward, marker line included). `None` when
-/// the two snapshots cannot be aligned that confidently.
+/// half of `seen` (the snapshot cap sliding forward, marker line included; an overlap
+/// covering all of `current` means nothing new was written, so the suffix is empty).
+/// `None` when the two snapshots cannot be aligned that confidently.
 fn new_log_output<'a>(seen: &str, current: &'a str) -> Option<&'a str> {
     if let Some(new) = current.strip_prefix(seen) {
         return Some(new);
     }
     // A shared first line is the snapshot's truncation marker, not container output:
-    // align the bodies after it, since the marker itself never slides.
+    // align the bodies after it, since the marker itself never slides. The same goes
+    // for a marker line only `current` has — the snapshot crossing the cap for the
+    // first time gains the marker `seen` never had, so align `seen` against the body
+    // after it. A marker-shaped line already in `seen` is container output, not the
+    // snapshot's marker, and is left alone.
     let (seen, current) = match (seen.find('\n'), current.find('\n')) {
         (Some(a), Some(b)) if seen[..=a] == current[..=b] => (&seen[a + 1..], &current[b + 1..]),
+        (_, Some(b))
+            if current[..=b].starts_with("[fleetr: ")
+                && current[..=b].ends_with("]\n")
+                && !seen.contains(&current[..=b]) =>
+        {
+            (seen, &current[b + 1..])
+        }
         _ => (seen, current),
     };
     if seen.is_empty() || current.is_empty() {
@@ -316,7 +328,7 @@ fn new_log_output<'a>(seen: &str, current: &'a str) -> Option<&'a str> {
             return None;
         }
         let overlap = seen.len() - pos;
-        if overlap < current.len() && current.starts_with(&seen[pos..]) {
+        if overlap <= current.len() && current.starts_with(&seen[pos..]) {
             return Some(&current[overlap..]);
         }
         from = pos + 1;
