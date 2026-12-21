@@ -1,4 +1,4 @@
-//! Streaming commands: `get -w` and `audit --follow`.
+//! Streaming commands: `get -w`, `audit --follow` and `logs -f`.
 //!
 //! Still sans-IO: [`stream`] never prints, sleeps or reads signals. The caller passes
 //!
@@ -14,6 +14,15 @@
 //! revision of the initial read, so nothing is missed or repeated in between. If the cursor
 //! is compacted away (the consumer fell behind), the stream ends with the `TooOld` error
 //! naming the oldest readable revision; it never resyncs silently.
+//!
+//! `logs -f` has no revision cursor to resume from: the agent log route serves a bounded
+//! snapshot, so it polls that snapshot (paced by `idle`, like the other streams) and prints
+//! only the part that extends what was already shown. That keeps the agent/API wire unchanged
+//! at the cost of re-fetching the snapshot each poll. When a snapshot does not extend the
+//! previous one (container restart, rotation, or the snapshot cap sliding past what was
+//! shown), the stream says so and re-shows the current output rather than silently dropping
+//! or repeating lines; a snapshot whose tail still overlaps the previous one by at least
+//! half is aligned on that overlap, so the common cap-slide case repeats nothing.
 
 use crate::{audit_table, cell, object_table, Client};
 use crate::{columns, event_json, event_type, kind_name, Cli, Command, Error, Output};
@@ -32,7 +41,9 @@ pub enum Flow {
 pub fn is_streaming(cli: &Cli) -> bool {
     matches!(
         cli.command,
-        Command::Get { watch: true, .. } | Command::Audit { follow: true, .. }
+        Command::Get { watch: true, .. }
+            | Command::Audit { follow: true, .. }
+            | Command::Logs { follow: true, .. }
     )
 }
 
@@ -55,6 +66,10 @@ pub fn stream(
             ref exclude_reason,
             follow: true,
         } => follow_audit(client, from_rev, exclude_reason, cli.output, emit, idle),
+        Command::Logs {
+            ref pod,
+            follow: true,
+        } => follow_logs(client, pod, cli.output, emit, idle),
         _ => Err(Error::Manifest(
             "this command does not stream; use `run`".into(),
         )),
@@ -205,6 +220,196 @@ fn follow_audit(
         .replace("  \n", "\n"),
         Output::Json => jsonl(&event_json(e)),
     })
+}
+
+fn follow_logs(
+    client: &dyn Client,
+    pod: &str,
+    output: Output,
+    emit: &mut dyn FnMut(&str) -> Flow,
+    idle: &mut dyn FnMut() -> Flow,
+) -> Result<(), Error> {
+    let mut out = LogOutput::new(pod, output);
+    let mut seen = client.logs(pod)?;
+    if out.text(&seen, emit) == Flow::Stop {
+        return Ok(());
+    }
+    loop {
+        if idle() == Flow::Stop {
+            out.finish(emit);
+            return Ok(());
+        }
+        let current = match client.logs(pod) {
+            Ok(current) => current,
+            Err(e) => {
+                // The Pod was deleted, its logs were reclaimed, or the agent became
+                // unreachable: say which and end, instead of polling a dead Pod forever
+                // or silently missing whatever a same-name replacement writes.
+                out.marker(
+                    "ended",
+                    &format!("logs for pod {pod} are no longer available ({e}); stopping follow"),
+                    emit,
+                );
+                return Ok(());
+            }
+        };
+        if current != seen {
+            match new_log_output(&seen, &current) {
+                Some(new) => {
+                    if out.text(new, emit) == Flow::Stop {
+                        return Ok(());
+                    }
+                }
+                None => {
+                    if out.marker(
+                        "resync",
+                        "log output changed without extending what was shown (container \
+                         restarted or output rotated); showing the current output, which \
+                         may repeat lines already shown",
+                        emit,
+                    ) == Flow::Stop
+                    {
+                        return Ok(());
+                    }
+                    if out.text(&current, emit) == Flow::Stop {
+                        return Ok(());
+                    }
+                }
+            }
+            seen = current;
+        }
+    }
+}
+
+/// The part of `current` not already shown in `seen`, when it can be identified: the
+/// suffix when `current` extends `seen`, or the suffix after a tail overlap of at least
+/// half of `seen` (the snapshot cap sliding forward, marker line included). `None` when
+/// the two snapshots cannot be aligned that confidently.
+fn new_log_output<'a>(seen: &str, current: &'a str) -> Option<&'a str> {
+    if let Some(new) = current.strip_prefix(seen) {
+        return Some(new);
+    }
+    // A shared first line is the snapshot's truncation marker, not container output:
+    // align the bodies after it, since the marker itself never slides.
+    let (seen, current) = match (seen.find('\n'), current.find('\n')) {
+        (Some(a), Some(b)) if seen[..=a] == current[..=b] => (&seen[a + 1..], &current[b + 1..]),
+        _ => (seen, current),
+    };
+    if seen.is_empty() || current.is_empty() {
+        return None;
+    }
+    // Anchor on the first line of `current` (capped, for one very long line) and try its
+    // occurrences in the first half of `seen`, earliest first: an occurrence at `pos`
+    // aligns when the rest of `seen` is a prefix of `current`, which is exactly the
+    // overlap being at least half of `seen`.
+    // shortcut: repeated identical lines can make this scan quadratic in pathological
+    // output; replace with a KMP alignment if a real workload ever shows that.
+    let mut anchor_end = current.find('\n').map_or(current.len(), |i| i + 1).min(128);
+    while !current.is_char_boundary(anchor_end) {
+        anchor_end -= 1;
+    }
+    let anchor = &current[..anchor_end];
+    let mut from = 0;
+    while from <= seen.len() / 2 {
+        let pos = from + seen[from..].find(anchor)?;
+        if pos > seen.len() / 2 {
+            return None;
+        }
+        let overlap = seen.len() - pos;
+        if overlap < current.len() && current.starts_with(&seen[pos..]) {
+            return Some(&current[overlap..]);
+        }
+        from = pos + 1;
+        while from < seen.len() && !seen.is_char_boundary(from) {
+            from += 1;
+        }
+    }
+    None
+}
+
+/// Renders followed log output: raw text as it arrives, or one JSON object per line
+/// (`{"type":"log","pod":...,"line":...}`, plus `resync`/`ended` marker objects),
+/// matching the JSON-lines shape of `get -w`. A partial last line is held back in JSON
+/// mode until its newline arrives (or the stream ends), so a line is never split.
+struct LogOutput<'a> {
+    pod: &'a str,
+    output: Output,
+    /// JSON mode only: text after the last newline seen so far.
+    pending: String,
+    /// Table mode only: whether the next marker starts on its own line.
+    at_line_start: bool,
+}
+
+impl<'a> LogOutput<'a> {
+    fn new(pod: &'a str, output: Output) -> Self {
+        LogOutput {
+            pod,
+            output,
+            pending: String::new(),
+            at_line_start: true,
+        }
+    }
+
+    fn text(&mut self, text: &str, emit: &mut dyn FnMut(&str) -> Flow) -> Flow {
+        match self.output {
+            Output::Table => {
+                if text.is_empty() {
+                    return Flow::Continue;
+                }
+                self.at_line_start = text.ends_with('\n');
+                emit(text)
+            }
+            Output::Json => {
+                self.pending += text;
+                while let Some(i) = self.pending.find('\n') {
+                    let line: String = self.pending.drain(..=i).collect();
+                    let line = line.strip_suffix('\n').unwrap_or(&line);
+                    if emit(&jsonl(&json!({
+                        "type": "log",
+                        "pod": self.pod,
+                        "line": line,
+                    }))) == Flow::Stop
+                    {
+                        return Flow::Stop;
+                    }
+                }
+                Flow::Continue
+            }
+        }
+    }
+
+    fn marker(&mut self, kind: &str, message: &str, emit: &mut dyn FnMut(&str) -> Flow) -> Flow {
+        match self.output {
+            Output::Table => {
+                let prefix = if self.at_line_start { "" } else { "\n" };
+                self.at_line_start = true;
+                emit(&format!("{prefix}[fleetr: {message}]\n"))
+            }
+            Output::Json => {
+                if self.finish(emit) == Flow::Stop {
+                    return Flow::Stop;
+                }
+                emit(&jsonl(&json!({
+                    "type": kind,
+                    "pod": self.pod,
+                    "message": message,
+                })))
+            }
+        }
+    }
+
+    /// Flush a held-back partial line (JSON mode) at the end of the stream.
+    fn finish(&mut self, emit: &mut dyn FnMut(&str) -> Flow) -> Flow {
+        if self.pending.is_empty() {
+            return Flow::Continue;
+        }
+        let line = std::mem::take(&mut self.pending);
+        emit(&jsonl(&json!({
+            "type": "log",
+            "pod": self.pod,
+            "line": line,
+        })))
+    }
 }
 
 fn jsonl(v: &Value) -> String {

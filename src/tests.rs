@@ -1479,8 +1479,8 @@ impl Client for Shared {
     fn audit(&self, _: Option<u64>) -> Result<Vec<Event>, Error> {
         unimplemented!()
     }
-    fn logs(&self, _: &str) -> Result<String, Error> {
-        unimplemented!()
+    fn logs(&self, pod: &str) -> Result<String, Error> {
+        self.0.borrow().logs(pod)
     }
     fn list_with_rev(&self, kind: Kind) -> Result<(Vec<Value>, u64), Error> {
         self.0.borrow().list_with_rev(kind)
@@ -1709,16 +1709,110 @@ fn audit_follow_honours_from_rev_and_json_lines() {
     assert_eq!(revs, [2, 3], "from-rev is exclusive; no duplicates");
 }
 
+fn pod_with_logs(logs: &str) -> InProcess {
+    let mut c = InProcess::default();
+    let pod = r#"{"kind":"Pod","metadata":{"name":"p"},"spec":{"containers":[{"name":"a","image":"oci:/i"}]}}"#;
+    ok(&mut c, "apply -f m", pod);
+    c.logs.insert("p".into(), logs.into());
+    c
+}
+
+fn append_logs(text: &'static str) -> Step<'static> {
+    Box::new(move |c: &mut InProcess| {
+        c.logs.get_mut("p").unwrap().push_str(text);
+    })
+}
+
+#[test]
+fn logs_follow_prints_existing_output_once_then_new_lines_as_they_arrive() {
+    let c = pod_with_logs("first\nsecond\n");
+    let steps: Vec<Step> = vec![append_logs("third\n"), append_logs("fourth\n")];
+    let (out, r) = streamed(c, "logs p -f", steps);
+    r.unwrap();
+    // The pre-existing output exactly once, then each later line without re-invoking.
+    assert_eq!(out.concat(), "first\nsecond\nthird\nfourth\n");
+}
+
+#[test]
+fn logs_follow_aligns_a_sliding_capped_snapshot_without_repeating_lines() {
+    // The snapshot cap drops older lines behind a marker line: the tail overlaps, so
+    // only the genuinely new lines print.
+    let marker = "[fleetr: older log output truncated]\n";
+    let c = pod_with_logs(&format!("{marker}l1\nl2\nl3\nl4\nl5\nl6\n"));
+    let steps: Vec<Step> = vec![Box::new(move |c: &mut InProcess| {
+        c.logs
+            .insert("p".into(), format!("{marker}l3\nl4\nl5\nl6\nl7\nl8\n"));
+    })];
+    let (out, r) = streamed(c, "logs p --follow", steps);
+    r.unwrap();
+    assert_eq!(
+        out.concat(),
+        format!("{marker}l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n")
+    );
+}
+
+#[test]
+fn logs_follow_says_so_and_reshows_output_that_does_not_extend_what_was_shown() {
+    // A container restart replaces the output: no silent drop, no silent repeat.
+    let c = pod_with_logs("old boot\nready\n");
+    let steps: Vec<Step> = vec![Box::new(|c: &mut InProcess| {
+        c.logs.insert("p".into(), "new boot\nready\n".into());
+    })];
+    let (out, r) = streamed(c, "logs p -f", steps);
+    r.unwrap();
+    let text = out.concat();
+    assert!(text.starts_with("old boot\nready\n[fleetr: "), "{text}");
+    assert!(text.contains("may repeat lines already shown"), "{text}");
+    assert!(text.ends_with("new boot\nready\n"), "{text}");
+}
+
+#[test]
+fn logs_follow_ends_with_a_message_when_the_pod_is_deleted() {
+    let c = pod_with_logs("hello\n");
+    let steps: Vec<Step> = vec![Box::new(|c: &mut InProcess| {
+        ok(c, "delete pod p", "");
+    })];
+    let (out, r) = streamed(c, "logs p -f", steps);
+    r.unwrap();
+    assert_eq!(
+        out.concat(),
+        "hello\n[fleetr: logs for pod p are no longer available (not found); stopping follow]\n"
+    );
+}
+
+#[test]
+fn logs_follow_json_is_one_object_per_line_and_never_splits_a_line() {
+    let c = pod_with_logs("one\ntw");
+    let steps: Vec<Step> = vec![append_logs("o\nthree\n")];
+    let (out, r) = streamed(c, "logs p -f -o json", steps);
+    r.unwrap();
+    let lines: Vec<Value> = out
+        .concat()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            json!({"type": "log", "pod": "p", "line": "one"}),
+            json!({"type": "log", "pod": "p", "line": "two"}),
+            json!({"type": "log", "pod": "p", "line": "three"}),
+        ]
+    );
+}
+
 #[test]
 fn streaming_flags_are_exclusive_with_time_travel_and_not_run_by_run() {
     assert!(Cli::try_parse_from(["ctl", "get", "pod", "-w", "--at-rev", "1"]).is_err());
     assert!(Cli::try_parse_from(["ctl", "get", "pod", "-w", "--at-time", "1"]).is_err());
     let mut c = InProcess::default();
-    for args in ["get pod -w", "audit --follow"] {
+    for args in ["get pod -w", "audit --follow", "logs p -f"] {
         let msg = ctl(&mut c, args, "").unwrap_err().to_string();
         assert!(msg.contains("stream"), "{args}: {msg}");
     }
     let one_shot = Cli::try_parse_from(["ctl", "get", "pod"]).unwrap();
+    assert!(!is_streaming(&one_shot));
+    let one_shot = Cli::try_parse_from(["ctl", "logs", "p"]).unwrap();
     assert!(!is_streaming(&one_shot));
 }
 

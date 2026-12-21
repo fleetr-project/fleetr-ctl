@@ -176,7 +176,13 @@ pub enum Command {
         exclude_reason: Vec<String>,
     },
     /// Show a Pod's container output.
-    Logs { pod: String },
+    Logs {
+        pod: String,
+        /// After the existing output, keep printing new output until interrupted.
+        /// `-o json` prints one JSON object per line.
+        #[arg(short = 'f', long)]
+        follow: bool,
+    },
     /// Show who changed what and why.
     Audit {
         /// Only writes after this revision.
@@ -540,7 +546,12 @@ pub fn run(
                 }
             })
         }
-        Command::Logs { ref pod } => client.logs(pod),
+        Command::Logs { ref pod, follow } => {
+            if follow {
+                return Err(streaming_only("logs -f"));
+            }
+            client.logs(pod)
+        }
         Command::Audit {
             from_rev,
             ref exclude_reason,
