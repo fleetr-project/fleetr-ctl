@@ -1817,10 +1817,66 @@ fn audit_follow_dumps_history_then_only_new_rows_without_excluded_reasons() {
         out,
         [
             "REV  TYPE  OBJECT          ACTOR  REASON\n1    put   deployment/web  alice  first\n",
-            "4  put  deployment/web  dave  grow\n",
-            "5  delete  deployment/web  erin\n",
+            "4    put   deployment/web  dave   grow\n",
+            // `delete` is wider than the initial TYPE column, so it widens it.
+            "5    delete  deployment/web  erin\n",
         ]
     );
+}
+
+#[test]
+fn audit_follow_streamed_rows_align_with_the_initial_table() {
+    let mut c = InProcess::default();
+    ok(
+        &mut c,
+        "apply -f m --as alice-long-name --reason first",
+        DEPLOY,
+    ); // rev 1
+    let steps: Vec<Step> = vec![
+        Box::new(|c| {
+            ok(
+                c,
+                "scale deployment web --replicas 9 --as bob --reason grow",
+                "",
+            );
+        }), // rev 2: same object, shorter actor
+        Box::new(|c| {
+            ok(
+                c,
+                "apply -f m --as carol --reason wider",
+                &DEPLOY.replace("\"web\"", "\"web-longer-name\""),
+            );
+        }), // rev 3: wider object widens the column
+        Box::new(|c| {
+            ok(
+                c,
+                "scale deployment web --replicas 3 --as bob --reason again",
+                "",
+            );
+        }), // rev 4: aligns with the widened column
+    ];
+    let (out, r) = streamed(c, "audit --follow", steps);
+    r.unwrap();
+    let text = out.concat();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "header + initial + 3 streamed: {text:?}");
+    let offset = |line: &str, cell: &str| line.find(cell).unwrap();
+    // Streamed rev 2 uses the initial widths: every column starts where the
+    // initial row's column starts, despite the shorter actor.
+    for cell in ["deployment/web", "bob"] {
+        let initial = if cell == "bob" {
+            offset(lines[1], "alice-long-name")
+        } else {
+            offset(lines[1], cell)
+        };
+        assert_eq!(offset(lines[2], cell), initial, "{cell} offset in {text:?}");
+    }
+    assert_eq!(offset(lines[2], "grow"), offset(lines[1], "first"));
+    // The wider object at rev 3 widens OBJECT; rev 4's actor then starts at
+    // the same offset as rev 3's actor, not the initial one.
+    assert!(offset(lines[3], "carol") > offset(lines[1], "alice-long-name"));
+    assert_eq!(offset(lines[4], "bob"), offset(lines[3], "carol"));
+    assert_eq!(offset(lines[4], "again"), offset(lines[3], "wider"));
 }
 
 #[test]
