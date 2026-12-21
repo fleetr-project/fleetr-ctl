@@ -174,6 +174,11 @@ pub enum Command {
         /// Hide events whose reason is exactly this (repeatable), e.g. `lease`.
         #[arg(long = "exclude-reason", value_name = "REASON")]
         exclude_reason: Vec<String>,
+        /// After the current state, re-print the object and its history on every
+        /// change (each re-print headed by the revision that caused it) until
+        /// interrupted or the object is deleted. `-o json` prints JSON lines.
+        #[arg(short = 'w', long)]
+        watch: bool,
     },
     /// Show a Pod's container output.
     Logs {
@@ -508,7 +513,11 @@ pub fn run(
             events,
             all_events,
             ref exclude_reason,
+            watch,
         } => {
+            if watch {
+                return Err(streaming_only("describe -w"));
+            }
             let obj = match client.get(kind, name, None) {
                 Ok(o) => Some(o),
                 Err(Error::Api(ApiError::NotFound)) => None,
@@ -516,35 +525,21 @@ pub fn run(
             };
             let mut history = client.audit(None)?;
             history.retain(|e| e.kind == kind && e.name == *name);
-            // Who deleted it comes from the whole history, before any filter or cap.
-            let deleted = history
-                .last()
-                .filter(|e| e.event_type == EventType::Delete)
-                .map(|e| (e.rev, e.audit.actor.clone()));
-            let had_history = !history.is_empty();
-            drop_excluded(&mut history, exclude_reason);
             // A gone object with no history is a plain NotFound; with history, the
             // history is the answer (that is when describe is most useful).
-            if obj.is_none() && !had_history {
+            if obj.is_none() && history.is_empty() {
                 return Err(Error::Api(ApiError::NotFound));
             }
-            let total = history.len();
-            let shown = if all_events { total } else { events.min(total) };
-            let omitted = total - shown;
-            history.drain(..omitted);
-            Ok(match cli.output {
-                Output::Json => pretty(&json!({
-                    "kind": kind_name(kind),
-                    "name": name,
-                    "found": obj.is_some(),
-                    "object": obj,
-                    "events": history.iter().map(event_json).collect::<Vec<_>>(),
-                    "eventsOmitted": omitted,
-                })),
-                Output::Table => {
-                    describe_table(kind, name, obj.as_ref(), deleted, &history, omitted)
-                }
-            })
+            Ok(describe_render(
+                kind,
+                name,
+                obj.as_ref(),
+                &history,
+                events,
+                all_events,
+                exclude_reason,
+                cli.output,
+            ))
         }
         Command::Logs { ref pod, follow } => {
             if follow {
@@ -569,6 +564,91 @@ pub fn run(
             })
         }
     }
+}
+
+/// The events `describe` shows: `history` (oldest first, unfiltered) minus the
+/// excluded reasons, capped to the last `events` unless `all_events`, plus how
+/// many were omitted by the cap. Who deleted the object comes from the whole
+/// history, before any filter or cap.
+fn describe_shown<'a>(
+    history: &'a [Event],
+    events: usize,
+    all_events: bool,
+    exclude_reason: &[String],
+) -> (Vec<&'a Event>, usize, Option<(u64, String)>) {
+    let deleted = history
+        .last()
+        .filter(|e| e.event_type == EventType::Delete)
+        .map(|e| (e.rev, e.audit.actor.clone()));
+    let kept: Vec<&Event> = history
+        .iter()
+        .filter(|e| {
+            e.audit
+                .reason
+                .as_deref()
+                .is_none_or(|r| !exclude_reason.iter().any(|x| x == r))
+        })
+        .collect();
+    let shown = if all_events {
+        kept.len()
+    } else {
+        events.min(kept.len())
+    };
+    let omitted = kept.len() - shown;
+    (kept[omitted..].to_vec(), omitted, deleted)
+}
+
+/// One `describe` print (table, or pretty JSON for the one-shot form), shared by
+/// `run` and the `--watch` stream in [`crate::stream`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn describe_render(
+    kind: Kind,
+    name: &str,
+    obj: Option<&Value>,
+    history: &[Event],
+    events: usize,
+    all_events: bool,
+    exclude_reason: &[String],
+    output: Output,
+) -> String {
+    match output {
+        Output::Json => pretty(&describe_value(
+            kind,
+            name,
+            obj,
+            history,
+            events,
+            all_events,
+            exclude_reason,
+        )),
+        Output::Table => {
+            let (shown, omitted, deleted) =
+                describe_shown(history, events, all_events, exclude_reason);
+            describe_table(kind, name, obj, deleted, &shown, omitted)
+        }
+    }
+}
+
+/// The JSON form of one `describe` print; the watch stream adds `type`/`rev`
+/// and emits it as one line per print.
+pub(crate) fn describe_value(
+    kind: Kind,
+    name: &str,
+    obj: Option<&Value>,
+    history: &[Event],
+    events: usize,
+    all_events: bool,
+    exclude_reason: &[String],
+) -> Value {
+    let (shown, omitted, _) = describe_shown(history, events, all_events, exclude_reason);
+    json!({
+        "kind": kind_name(kind),
+        "name": name,
+        "found": obj.is_some(),
+        "object": obj,
+        "events": shown.iter().map(|e| event_json(e)).collect::<Vec<_>>(),
+        "eventsOmitted": omitted,
+    })
 }
 
 /// Remove events whose reason is exactly one of `exclude` (shared by `audit` and `describe`).
@@ -1088,7 +1168,7 @@ fn describe_table(
     name: &str,
     obj: Option<&Value>,
     deleted: Option<(u64, String)>,
-    events: &[Event],
+    events: &[&Event],
     omitted: usize,
 ) -> String {
     let id = format!("{}/{name}", kind_name(kind));
