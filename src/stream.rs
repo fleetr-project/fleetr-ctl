@@ -276,7 +276,16 @@ fn watch_describe(
         }
         let (batch, next) = client.events_after(Some(kind), Some(cursor))?;
         cursor = next;
-        let matching: Vec<Event> = batch.into_iter().filter(|e| e.name == name).collect();
+        let mut matching: Vec<Event> = batch.into_iter().filter(|e| e.name == name).collect();
+        // Deletion ends the stream wherever it falls in the batch: a same-name
+        // recreation later in the same poll is a new object, not a continuation,
+        // so nothing after the first Delete is applied, printed or watched.
+        if let Some(i) = matching
+            .iter()
+            .position(|e| e.event_type == EventType::Delete)
+        {
+            matching.truncate(i + 1);
+        }
         let Some(last) = matching.last() else {
             continue;
         };

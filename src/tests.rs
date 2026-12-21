@@ -1646,6 +1646,30 @@ fn describe_watch_reprints_on_change_ignores_others_and_exits_on_delete() {
 }
 
 #[test]
+fn describe_watch_ends_at_delete_even_when_recreated_in_the_same_poll() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m --as alice --reason launch", DEPLOY); // rev 1
+    let steps: Vec<Step> = vec![
+        // Delete and recreate between two polls: both events land in one batch.
+        Box::new(|c| {
+            ok(c, "delete deployment web --as carol", ""); // rev 2
+            put_deploy(9, "web")(c); // rev 3: a new object, not watched
+        }),
+        Box::new(put_deploy(7, "web")), // rev 4: must never be printed
+    ];
+    let (out, r) = streamed(c, "describe deployment web -w", steps);
+    r.unwrap();
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(out[1].starts_with("--- rev 2 ---\n"), "{}", out[1]);
+    assert!(
+        out[1].contains("(deleted at revision 2 by carol; showing history)"),
+        "{}",
+        out[1]
+    );
+    assert!(!out[1].contains("REPLICAS: 9"), "{}", out[1]);
+}
+
+#[test]
 fn describe_watch_json_is_one_object_per_print_and_missing_or_deleted_ends() {
     let mut c = InProcess::default();
     ok(&mut c, "apply -f m --as alice --reason launch", DEPLOY); // rev 1
