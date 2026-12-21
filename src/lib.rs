@@ -1216,42 +1216,70 @@ fn describe_table(
     out
 }
 
+const AUDIT_HEADER: [&str; 5] = ["REV", "TYPE", "OBJECT", "ACTOR", "REASON"];
+
+fn audit_row(e: &Event) -> Vec<String> {
+    vec![
+        e.rev.to_string(),
+        event_type(e).into(),
+        format!("{}/{}", kind_name(e.kind), e.name),
+        e.audit.actor.clone(),
+        e.audit.reason.clone().unwrap_or_default(),
+    ]
+}
+
 fn audit_table(events: &[Event]) -> String {
-    let rows = events
-        .iter()
-        .map(|e| {
-            vec![
-                e.rev.to_string(),
-                event_type(e).into(),
-                format!("{}/{}", kind_name(e.kind), e.name),
-                e.audit.actor.clone(),
-                e.audit.reason.clone().unwrap_or_default(),
-            ]
-        })
-        .collect();
-    table(&["REV", "TYPE", "OBJECT", "ACTOR", "REASON"], rows)
+    let rows = events.iter().map(audit_row).collect();
+    table(&AUDIT_HEADER, rows)
+}
+
+/// Column widths of the audit table for `events` (header included), so
+/// `audit --follow` can format streamed rows with the same widths as the
+/// initial batch instead of narrower fixed spacing.
+pub(crate) fn audit_widths(events: &[Event]) -> Vec<usize> {
+    let rows: Vec<Vec<String>> = events.iter().map(audit_row).collect();
+    column_widths(&AUDIT_HEADER, &rows)
+}
+
+/// One streamed audit row at the established `widths`. A cell longer than its
+/// column widens that column for this and later rows (rows already printed
+/// cannot move), so the common case stays aligned with the initial batch.
+pub(crate) fn audit_line(e: &Event, widths: &mut [usize]) -> String {
+    let row = audit_row(e);
+    for (w, c) in widths.iter_mut().zip(&row) {
+        *w = (*w).max(c.len());
+    }
+    format_row(&row, widths)
 }
 
 /// Left-aligned columns separated by two spaces.
 fn table(header: &[&str], rows: Vec<Vec<String>>) -> String {
+    let width = column_widths(header, &rows);
+    let header = header.iter().map(|h| h.to_string()).collect();
+    let mut out = String::new();
+    for row in std::iter::once(header).chain(rows) {
+        out += &format_row(&row, &width);
+    }
+    out
+}
+
+fn column_widths(header: &[&str], rows: &[Vec<String>]) -> Vec<usize> {
     let mut width: Vec<usize> = header.iter().map(|h| h.len()).collect();
-    for row in &rows {
+    for row in rows {
         for (w, c) in width.iter_mut().zip(row) {
             *w = (*w).max(c.len());
         }
     }
-    let header = header.iter().map(|h| h.to_string()).collect();
-    let mut out = String::new();
-    for row in std::iter::once(header).chain(rows) {
-        let line: Vec<_> = row
-            .iter()
-            .zip(&width)
-            .map(|(c, w)| format!("{c:w$}"))
-            .collect();
-        out += line.join("  ").trim_end();
-        out += "\n";
-    }
-    out
+    width
+}
+
+fn format_row(row: &[String], width: &[usize]) -> String {
+    let line: Vec<_> = row
+        .iter()
+        .zip(width)
+        .map(|(c, w)| format!("{c:w$}"))
+        .collect();
+    line.join("  ").trim_end().to_string() + "\n"
 }
 
 #[cfg(test)]

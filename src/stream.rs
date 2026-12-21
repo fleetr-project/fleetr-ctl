@@ -24,7 +24,10 @@
 //! or repeating lines; a snapshot whose tail still overlaps the previous one by at least
 //! half is aligned on that overlap, so the common cap-slide case repeats nothing.
 
-use crate::{audit_table, cell, describe_render, describe_value, object_table, Client};
+use crate::{
+    audit_line, audit_table, audit_widths, cell, describe_render, describe_value, object_table,
+    Client,
+};
 use crate::{columns, event_json, event_type, kind_name, Cli, Command, Error, Output};
 use fleetr_api::api::{Error as ApiError, Event, EventType};
 use fleetr_api::types::Kind;
@@ -334,17 +337,11 @@ fn follow_audit(
     if emit(&first) == Flow::Stop {
         return Ok(());
     }
+    // Streamed rows reuse the initial batch's column widths, so they line up
+    // with it; a longer cell later widens its column from that row on.
+    let mut widths = audit_widths(&events);
     follow(client, None, cursor, emit, idle, keep, |e| match output {
-        Output::Table => format!(
-            "{}  {}  {}/{}  {}  {}\n",
-            e.rev,
-            event_type(e),
-            kind_name(e.kind),
-            e.name,
-            e.audit.actor,
-            e.audit.reason.as_deref().unwrap_or_default()
-        )
-        .replace("  \n", "\n"),
+        Output::Table => audit_line(e, &mut widths),
         Output::Json => jsonl(&event_json(e)),
     })
 }
