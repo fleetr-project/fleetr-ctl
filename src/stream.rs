@@ -1,4 +1,4 @@
-//! Streaming commands: `get -w`, `audit --follow` and `logs -f`.
+//! Streaming commands: `get -w`, `describe -w`, `audit --follow` and `logs -f`.
 //!
 //! Still sans-IO: [`stream`] never prints, sleeps or reads signals. The caller passes
 //!
@@ -24,9 +24,9 @@
 //! or repeating lines; a snapshot whose tail still overlaps the previous one by at least
 //! half is aligned on that overlap, so the common cap-slide case repeats nothing.
 
-use crate::{audit_table, cell, object_table, Client};
+use crate::{audit_table, cell, describe_render, describe_value, object_table, Client};
 use crate::{columns, event_json, event_type, kind_name, Cli, Command, Error, Output};
-use fleetr_api::api::{Error as ApiError, Event};
+use fleetr_api::api::{Error as ApiError, Event, EventType};
 use fleetr_api::types::Kind;
 use serde_json::{json, Value};
 
@@ -42,6 +42,7 @@ pub fn is_streaming(cli: &Cli) -> bool {
     matches!(
         cli.command,
         Command::Get { watch: true, .. }
+            | Command::Describe { watch: true, .. }
             | Command::Audit { follow: true, .. }
             | Command::Logs { follow: true, .. }
     )
@@ -61,6 +62,24 @@ pub fn stream(
             watch: true,
             ..
         } => watch_objects(client, kind, name.as_deref(), cli.output, emit, idle),
+        Command::Describe {
+            kind,
+            ref name,
+            events,
+            all_events,
+            ref exclude_reason,
+            watch: true,
+        } => watch_describe(
+            client,
+            kind,
+            name,
+            events,
+            all_events,
+            exclude_reason,
+            cli.output,
+            emit,
+            idle,
+        ),
         Command::Audit {
             from_rev,
             ref exclude_reason,
@@ -181,6 +200,105 @@ fn change_line(kind: Kind, e: &Event) -> String {
         }
     }
     line + "\n"
+}
+
+/// `describe -w`: the one-shot describe print, then a full re-print (headed by
+/// `--- rev N ---`, the revision that caused it) on every change to the object.
+/// The history is accumulated from the event stream itself, so each re-print is
+/// consistent with the revision in its header and no extra reads are needed.
+/// Deletion is printed and ends the stream (a same-name recreation is a new
+/// object; re-run to watch it), as does starting on an already-deleted object,
+/// whose history is printed once. An object that never existed is `NotFound`,
+/// exactly like the one-shot form. `-o json` prints one JSON object per print
+/// (`{"type":"describe","rev":N,...}`, the one-shot fields plus `type`/`rev`).
+#[allow(clippy::too_many_arguments)]
+fn watch_describe(
+    client: &dyn Client,
+    kind: Kind,
+    name: &str,
+    events: usize,
+    all_events: bool,
+    exclude_reason: &[String],
+    output: Output,
+    emit: &mut dyn FnMut(&str) -> Flow,
+    idle: &mut dyn FnMut() -> Flow,
+) -> Result<(), Error> {
+    // The snapshot and its revision come from one read; the history is capped to
+    // that revision so nothing is shown twice when the poll below resumes there.
+    let (objs, mut cursor) = client.list_with_rev(kind)?;
+    let mut obj = objs.into_iter().find(|o| o["metadata"]["name"] == name);
+    let (past, _) = client.events_after(Some(kind), None)?;
+    let mut history: Vec<Event> = past
+        .into_iter()
+        .filter(|e| e.name == name && e.rev <= cursor)
+        .collect();
+    if obj.is_none() && history.is_empty() {
+        return Err(Error::Api(ApiError::NotFound));
+    }
+    let print = |obj: Option<&Value>, history: &[Event], rev: u64, header: bool| -> String {
+        match output {
+            Output::Table => {
+                let body = describe_render(
+                    kind,
+                    name,
+                    obj,
+                    history,
+                    events,
+                    all_events,
+                    exclude_reason,
+                    output,
+                );
+                if header {
+                    format!("--- rev {rev} ---\n{body}")
+                } else {
+                    body
+                }
+            }
+            Output::Json => {
+                let mut v =
+                    describe_value(kind, name, obj, history, events, all_events, exclude_reason);
+                v["type"] = json!("describe");
+                v["rev"] = json!(rev);
+                jsonl(&v)
+            }
+        }
+    };
+    if emit(&print(obj.as_ref(), &history, cursor, false)) == Flow::Stop {
+        return Ok(());
+    }
+    if obj.is_none() {
+        // Already deleted: the history above is the whole answer.
+        return Ok(());
+    }
+    loop {
+        if idle() == Flow::Stop {
+            return Ok(());
+        }
+        let (batch, next) = client.events_after(Some(kind), Some(cursor))?;
+        cursor = next;
+        let matching: Vec<Event> = batch.into_iter().filter(|e| e.name == name).collect();
+        let Some(last) = matching.last() else {
+            continue;
+        };
+        let (rev, deleted) = (last.rev, last.event_type == EventType::Delete);
+        for e in &matching {
+            match e.event_type {
+                EventType::Delete => obj = None,
+                EventType::Put => {
+                    if let Some(o) = event_object(e) {
+                        obj = Some(o);
+                    }
+                }
+            }
+        }
+        history.extend(matching);
+        if emit(&print(obj.as_ref(), &history, rev, true)) == Flow::Stop {
+            return Ok(());
+        }
+        if deleted {
+            return Ok(());
+        }
+    }
 }
 
 fn follow_audit(

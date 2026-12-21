@@ -1602,6 +1602,120 @@ fn get_watch_json_is_one_valid_object_per_line() {
 }
 
 #[test]
+fn describe_watch_reprints_on_change_ignores_others_and_exits_on_delete() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m --as alice --reason launch", DEPLOY); // rev 1
+    let steps: Vec<Step> = vec![
+        Box::new(|c| {
+            ok(
+                c,
+                "scale deployment web --replicas 5 --as bob --reason scale-up",
+                "",
+            );
+        }), // rev 2
+        Box::new(put_deploy(1, "other")), // rev 3: not web, no re-print
+        Box::new(|c| {
+            ok(c, "delete deployment web --as carol", "");
+        }), // rev 4: printed, then the stream ends
+        Box::new(put_deploy(9, "web")),   // recreation must not be watched
+    ];
+    let (out, r) = streamed(c, "describe deployment web -w", steps);
+    r.unwrap();
+    assert_eq!(out.len(), 3, "{out:?}");
+    assert!(
+        out[0].starts_with("deployment/web  (resourceVersion 1)\n"),
+        "{}",
+        out[0]
+    );
+    assert!(out[0].contains("REPLICAS: 2\n"), "{}", out[0]);
+    assert!(out[0].contains("launch"), "{}", out[0]);
+    assert!(out[1].starts_with("--- rev 2 ---\n"), "{}", out[1]);
+    assert!(out[1].contains("REPLICAS: 5\n"), "{}", out[1]);
+    // The re-print carries the grown history, not only the change.
+    assert!(
+        out[1].contains("launch") && out[1].contains("scale-up"),
+        "{}",
+        out[1]
+    );
+    assert!(out[2].starts_with("--- rev 4 ---\n"), "{}", out[2]);
+    assert!(
+        out[2].contains("(deleted at revision 4 by carol; showing history)"),
+        "{}",
+        out[2]
+    );
+}
+
+#[test]
+fn describe_watch_json_is_one_object_per_print_and_missing_or_deleted_ends() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m --as alice --reason launch", DEPLOY); // rev 1
+    let steps: Vec<Step> = vec![Box::new(put_deploy(3, "web"))]; // rev 2
+    let (out, r) = streamed(c, "describe deployment web --watch -o json", steps);
+    r.unwrap();
+    let lines: Vec<Value> = out
+        .iter()
+        .map(|l| {
+            assert!(
+                l.ends_with('\n') && !l[..l.len() - 1].contains('\n'),
+                "{l:?}"
+            );
+            serde_json::from_str(l).unwrap()
+        })
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["type"], "describe");
+    assert_eq!(lines[0]["rev"], 1);
+    assert_eq!(lines[0]["found"], true);
+    assert_eq!(lines[0]["object"]["spec"]["replicas"], 2);
+    assert_eq!(lines[1]["rev"], 2);
+    assert_eq!(lines[1]["object"]["spec"]["replicas"], 3);
+    assert_eq!(lines[1]["events"].as_array().unwrap().len(), 2);
+
+    // Never existed: NotFound and nothing printed, like the one-shot form.
+    let (out, r) = streamed(InProcess::default(), "describe deployment ghost -w", vec![]);
+    assert!(matches!(r, Err(Error::Api(ApiError::NotFound))), "{r:?}");
+    assert!(out.is_empty());
+
+    // Already deleted: history printed once, then the stream ends even though a
+    // recreation step is waiting.
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m --as alice", DEPLOY);
+    ok(&mut c, "delete deployment web --as bob", "");
+    let steps: Vec<Step> = vec![Box::new(put_deploy(9, "web"))];
+    let (out, r) = streamed(c, "describe deployment web -w", steps);
+    r.unwrap();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(
+        out[0].contains("(deleted at revision 2 by bob; showing history)"),
+        "{}",
+        out[0]
+    );
+}
+
+#[test]
+fn describe_watch_reprints_even_when_the_change_reason_is_excluded() {
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m --as alice --reason launch", DEPLOY); // rev 1
+    let steps: Vec<Step> = vec![Box::new(|c| {
+        ok(
+            c,
+            "scale deployment web --replicas 5 --as bob --reason tick",
+            "",
+        );
+    })]; // rev 2, excluded from the history but still a change
+    let (out, r) = streamed(c, "describe deployment web -w --exclude-reason tick", steps);
+    r.unwrap();
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(out[1].starts_with("--- rev 2 ---\n"), "{}", out[1]);
+    assert!(out[1].contains("REPLICAS: 5\n"), "{}", out[1]);
+    assert!(
+        out[1].contains("launch") && !out[1].contains("tick"),
+        "{}",
+        out[1]
+    );
+}
+
+#[test]
 fn watch_stops_cleanly_when_the_sink_is_closed() {
     let mut c = InProcess::default();
     ok(&mut c, "apply -f m --as t", DEPLOY);
@@ -1839,13 +1953,20 @@ fn streaming_flags_are_exclusive_with_time_travel_and_not_run_by_run() {
     assert!(Cli::try_parse_from(["ctl", "get", "pod", "-w", "--at-rev", "1"]).is_err());
     assert!(Cli::try_parse_from(["ctl", "get", "pod", "-w", "--at-time", "1"]).is_err());
     let mut c = InProcess::default();
-    for args in ["get pod -w", "audit --follow", "logs p -f"] {
+    for args in [
+        "get pod -w",
+        "describe pod p -w",
+        "audit --follow",
+        "logs p -f",
+    ] {
         let msg = ctl(&mut c, args, "").unwrap_err().to_string();
         assert!(msg.contains("stream"), "{args}: {msg}");
     }
     let one_shot = Cli::try_parse_from(["ctl", "get", "pod"]).unwrap();
     assert!(!is_streaming(&one_shot));
     let one_shot = Cli::try_parse_from(["ctl", "logs", "p"]).unwrap();
+    assert!(!is_streaming(&one_shot));
+    let one_shot = Cli::try_parse_from(["ctl", "describe", "pod", "p"]).unwrap();
     assert!(!is_streaming(&one_shot));
 }
 
