@@ -277,11 +277,12 @@ pub fn parse_kind(s: &str) -> Result<Kind, String> {
         "node" | "nodes" | "no" => Ok(Kind::Node),
         "pod" | "pods" | "po" => Ok(Kind::Pod),
         "deployment" | "deployments" | "deploy" => Ok(Kind::Deployment),
+        "service" | "services" | "svc" => Ok(Kind::Service),
         "lease" | "leases" => Ok(Kind::Lease),
         "volume" | "volumes" | "vol" => Ok(Kind::Volume),
         "volumeclaim" | "volumeclaims" | "pvc" => Ok(Kind::VolumeClaim),
         _ => Err(format!(
-            "unknown kind {s:?} (expected node, pod, deployment, lease, volume or volumeclaim)"
+            "unknown kind {s:?} (expected node, pod, deployment, service, lease, volume or volumeclaim)"
         )),
     }
 }
@@ -1111,6 +1112,11 @@ fn columns(kind: Kind) -> &'static [(&'static str, &'static str)] {
             ("NAME", "/metadata/name"),
             ("REPLICAS", "/spec/replicas"),
             ("READY", "/status/readyReplicas"),
+            ("REV", "/metadata/resourceVersion"),
+        ],
+        Kind::Service => &[
+            ("NAME", "/metadata/name"),
+            ("CLUSTER-IP", "/status/clusterIp"),
             ("REV", "/metadata/resourceVersion"),
         ],
         Kind::Lease => &[
