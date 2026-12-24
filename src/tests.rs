@@ -159,7 +159,7 @@ fn get_table_json_and_time_travel() {
         ctl(&mut c, "get deploy nope", "").unwrap_err().to_string(),
         "not found"
     );
-    assert!(ctl(&mut c, "get service", "").is_err());
+    assert!(ctl(&mut c, "get banana", "").is_err());
 }
 
 const LEASE: &str = r#"{"kind":"Lease","metadata":{"name":"node-a"},"spec":{"renewTimeMs":1500}}"#;
@@ -243,6 +243,47 @@ fn volume_and_claim_apply_get_delete_round_trip() {
     assert!(ctl(&mut c, "get volumeclaim data-claim", "").is_err());
     // A bad field is rejected by the kind's own type.
     assert!(ctl(&mut c, "apply -f m", &VOLUME.replace("sizeBytes", "size")).is_err());
+}
+
+const SERVICE: &str = r#"{"kind":"Service","metadata":{"name":"web"},
+  "spec":{"selector":{"app":"web"},"ports":[{"name":"http","port":80,"targetPort":8080}]}}"#;
+
+#[test]
+fn service_apply_get_delete_round_trip() {
+    let mut c = InProcess::default();
+    assert_eq!(ok(&mut c, "apply -f m", SERVICE), "service/web created\n");
+    assert_eq!(ok(&mut c, "apply -f m", SERVICE), "service/web unchanged\n");
+    // The controller allocates the cluster IP into status; re-applying the
+    // manifest (which has no status) must stay a no-op, not clear it.
+    let mut svc: fleetr_api::types::Service = c.api.get("web", None).unwrap();
+    assert_eq!(svc.status.cluster_ip, None);
+    svc.status.cluster_ip = Some("10.96.0.1".into());
+    c.api
+        .update_status(svc, fleetr_api::api::Audit::new("ctrl", None))
+        .unwrap();
+    assert_eq!(ok(&mut c, "apply -f m", SERVICE), "service/web unchanged\n");
+    assert_eq!(
+        ok(&mut c, "get svc", ""),
+        "NAME  CLUSTER-IP  REV\nweb   10.96.0.1   2\n"
+    );
+    let one: Value = serde_json::from_str(&ok(&mut c, "get service web -o json", "")).unwrap();
+    assert_eq!(one["spec"]["ports"][0]["protocol"], "Tcp");
+    assert_eq!(one["status"]["clusterIp"], "10.96.0.1");
+    // A UDP port is rejected by the kind's own validation, not silently kept.
+    assert!(ctl(
+        &mut c,
+        "apply -f m",
+        &SERVICE.replace(
+            r#""targetPort":8080"#,
+            r#""targetPort":8080,"protocol":"Udp""#
+        )
+    )
+    .is_err());
+    assert_eq!(
+        ok(&mut c, "delete service web", ""),
+        "service/web deleted\n"
+    );
+    assert!(ctl(&mut c, "get service web", "").is_err());
 }
 
 #[test]
