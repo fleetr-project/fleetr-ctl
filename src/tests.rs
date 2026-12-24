@@ -286,6 +286,35 @@ fn service_apply_get_delete_round_trip() {
     assert!(ctl(&mut c, "get service web", "").is_err());
 }
 
+const INGRESS: &str = r#"{"kind":"Ingress","metadata":{"name":"shop"},
+  "spec":{"rules":[{"host":"shop.example.com","path":"/api","backendService":"api","backendPort":8080}]}}"#;
+
+#[test]
+fn ingress_apply_get_delete_round_trip() {
+    let mut c = InProcess::default();
+    assert_eq!(ok(&mut c, "apply -f m", INGRESS), "ingress/shop created\n");
+    assert_eq!(
+        ok(&mut c, "apply -f m", INGRESS),
+        "ingress/shop unchanged\n"
+    );
+    assert_eq!(ok(&mut c, "get ing", ""), "NAME  REV\nshop  1\n");
+    let one: Value = serde_json::from_str(&ok(&mut c, "get ingress shop -o json", "")).unwrap();
+    assert_eq!(one["spec"]["rules"][0]["backendService"], "api");
+    assert_eq!(one["spec"]["rules"][0]["backendPort"], 8080);
+    // A wildcard host is rejected by the kind's own validation.
+    assert!(ctl(
+        &mut c,
+        "apply -f m",
+        &INGRESS.replace("shop.example.com", "*.example.com")
+    )
+    .is_err());
+    assert_eq!(
+        ok(&mut c, "delete ingress shop", ""),
+        "ingress/shop deleted\n"
+    );
+    assert!(ctl(&mut c, "get ingress shop", "").is_err());
+}
+
 #[test]
 fn delete_and_audit_record_actor_and_reason() {
     let mut c = InProcess::default();
