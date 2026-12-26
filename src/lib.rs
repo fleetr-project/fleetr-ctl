@@ -264,6 +264,8 @@ impl fmt::Display for Error {
                 ApiError::Io(m) => write!(f, "io error: {m}"),
                 ApiError::Corrupt(m) => write!(f, "corrupt stored object: {m}"),
                 ApiError::Rejected(m) => write!(f, "rejected by the server: {m}"),
+                // Already the stable `forbidden: identity ...` shape.
+                ApiError::Forbidden(m) => write!(f, "{m}"),
             },
         }
     }
