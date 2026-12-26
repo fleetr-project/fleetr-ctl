@@ -284,8 +284,10 @@ pub fn parse_kind(s: &str) -> Result<Kind, String> {
         "lease" | "leases" => Ok(Kind::Lease),
         "volume" | "volumes" | "vol" => Ok(Kind::Volume),
         "volumeclaim" | "volumeclaims" | "pvc" => Ok(Kind::VolumeClaim),
+        "role" | "roles" => Ok(Kind::Role),
+        "binding" | "bindings" => Ok(Kind::Binding),
         _ => Err(format!(
-            "unknown kind {s:?} (expected node, pod, deployment, service, ingress, lease, volume or volumeclaim)"
+            "unknown kind {s:?} (expected node, pod, deployment, service, ingress, lease, volume, volumeclaim, role or binding)"
         )),
     }
 }
@@ -1142,6 +1144,15 @@ fn columns(kind: Kind) -> &'static [(&'static str, &'static str)] {
             ("SIZE-BYTES", "/spec/sizeBytes"),
             ("ACCESS-MODE", "/spec/accessMode"),
             ("VOLUME", "/spec/volumeName"),
+            ("REV", "/metadata/resourceVersion"),
+        ],
+        Kind::Role => &[
+            ("NAME", "/metadata/name"),
+            ("REV", "/metadata/resourceVersion"),
+        ],
+        Kind::Binding => &[
+            ("NAME", "/metadata/name"),
+            ("SUBJECT", "/spec/subject"),
             ("REV", "/metadata/resourceVersion"),
         ],
     }
