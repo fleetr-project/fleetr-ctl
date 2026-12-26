@@ -342,6 +342,52 @@ fn delete_and_audit_record_actor_and_reason() {
 }
 
 #[test]
+fn audit_shows_denial_records_with_what_was_refused() {
+    let mut c = InProcess::default();
+    ok(&mut c, "--as alice apply -f m --reason launch", DEPLOY);
+    c.api
+        .record_denial(&fleetr_api::policy::DenialRecord {
+            identity: "mallory".into(),
+            verb: fleetr_api::policy::Verb::Delete,
+            kind: Some(fleetr_api::policy::PolicyKind::Deployment),
+            name: Some("web".into()),
+            reason: "no matching rule".into(),
+            policy_revision: Some(1),
+            count: 3,
+        })
+        .unwrap();
+    c.api
+        .record_denial(&fleetr_api::policy::DenialRecord {
+            identity: "mallory".into(),
+            verb: fleetr_api::policy::Verb::Audit,
+            kind: None,
+            name: None,
+            reason: "no matching rule".into(),
+            policy_revision: Some(1),
+            count: 1,
+        })
+        .unwrap();
+    let table = ok(&mut c, "audit", "");
+    assert!(
+        table.contains("denied") && table.contains("deployment/web") && table.contains("mallory"),
+        "{table}"
+    );
+    assert!(
+        table.contains("denied delete Deployment/web (no matching rule) x3, policy rev 1"),
+        "{table}"
+    );
+    assert!(
+        table.contains("denied audit (no matching rule), policy rev 1"),
+        "{table}"
+    );
+    let j: Value = serde_json::from_str(&ok(&mut c, "audit --from-rev 1 -o json", "")).unwrap();
+    assert_eq!(j[0]["type"], "denied");
+    assert_eq!(j[0]["denial"]["verb"], "delete");
+    assert_eq!(j[0]["denial"]["count"], 3);
+    assert_eq!(j[1]["kind"], Value::Null);
+}
+
+#[test]
 fn audit_exclude_reason_filters_table_and_json_and_composes() {
     let mut c = InProcess::default();
     ok(&mut c, "--as alice apply -f m --reason launch", DEPLOY);

@@ -530,7 +530,7 @@ pub fn run(
                 Err(e) => return Err(e),
             };
             let mut history = client.audit(None)?;
-            history.retain(|e| e.kind == kind && e.name == *name);
+            history.retain(|e| e.kind == Some(kind) && e.name == *name);
             // A gone object with no history is a plain NotFound; with history, the
             // history is the answer (that is when describe is most useful).
             if obj.is_none() && history.is_empty() {
@@ -1171,18 +1171,55 @@ pub(crate) fn event_type(e: &Event) -> &'static str {
     match e.event_type {
         EventType::Put => "put",
         EventType::Delete => "delete",
+        EventType::Denied => "denied",
     }
 }
 
+/// One-line summary of a denial event for the audit REASON column
+/// (fleetr#139): what was refused, why, the coalesced count, and the
+/// policy revision that decided.
+pub(crate) fn denial_summary(e: &Event) -> Option<String> {
+    let d = e.denial.as_ref()?;
+    let target = match (&d.kind, &d.name) {
+        (Some(kind), Some(name)) => format!(" {kind}/{name}"),
+        (Some(kind), None) => format!(" {kind}"),
+        _ => String::new(),
+    };
+    let count = if d.count > 1 {
+        format!(" x{}", d.count)
+    } else {
+        String::new()
+    };
+    let policy = match d.policy_revision {
+        Some(rev) => format!(", policy rev {rev}"),
+        None => String::new(),
+    };
+    Some(format!(
+        "denied {}{target} ({}){count}{policy}",
+        d.verb, d.reason
+    ))
+}
+
 fn event_json(e: &Event) -> Value {
-    json!({
+    let mut v = json!({
         "rev": e.rev,
         "type": event_type(e),
-        "kind": kind_name(e.kind),
+        "kind": e.kind.map(kind_name),
         "name": e.name,
         "actor": e.audit.actor,
         "reason": e.audit.reason,
-    })
+    });
+    if let Some(d) = &e.denial {
+        v["denial"] = json!({
+            "verb": d.verb,
+            "kind": d.kind,
+            "name": d.name,
+            "reason": d.reason,
+            "policyRevision": d.policy_revision,
+            "count": d.count,
+        });
+    }
+    v
 }
 
 /// `describe` as text: header, the kind's table columns (minus name and revision, which the
@@ -1230,7 +1267,9 @@ fn describe_table(
                 e.rev.to_string(),
                 event_type(e).into(),
                 e.audit.actor.clone(),
-                e.audit.reason.clone().unwrap_or_default(),
+                denial_summary(e)
+                    .or_else(|| e.audit.reason.clone())
+                    .unwrap_or_default(),
             ]
         })
         .collect();
@@ -1246,9 +1285,15 @@ fn audit_row(e: &Event) -> Vec<String> {
     vec![
         e.rev.to_string(),
         event_type(e).into(),
-        format!("{}/{}", kind_name(e.kind), e.name),
+        match e.kind {
+            Some(kind) if !e.name.is_empty() => format!("{}/{}", kind_name(kind), e.name),
+            Some(kind) => kind_name(kind).to_string(),
+            None => "-".to_string(),
+        },
         e.audit.actor.clone(),
-        e.audit.reason.clone().unwrap_or_default(),
+        denial_summary(e)
+            .or_else(|| e.audit.reason.clone())
+            .unwrap_or_default(),
     ]
 }
 

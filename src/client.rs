@@ -176,9 +176,13 @@ impl Client for InProcess {
     }
 
     fn audit(&self, from: Option<u64>) -> Result<Vec<Event>, Error> {
-        let from = from.unwrap_or(self.api.compacted_revision());
-        let mut w = self.api.watch(None, from)?;
-        Ok(self.api.poll(&mut w)?)
+        // Audit records directly, not a watch poll: denial records
+        // (fleetr#139) are audit events but never watch events.
+        // As before, a cursorless audit starts at the compaction point:
+        // archived records of compacted revisions are not replayed here.
+        Ok(self
+            .api
+            .audit_events(from.or(Some(self.api.compacted_revision()))))
     }
 
     fn list_with_rev(&self, kind: Kind) -> Result<(Vec<Value>, u64), Error> {

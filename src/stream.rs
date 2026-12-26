@@ -170,7 +170,7 @@ fn watch_objects(
             Output::Json => jsonl(&json!({
                 "type": event_type(e),
                 "rev": e.rev,
-                "kind": kind_name(e.kind),
+                "kind": e.kind.map(kind_name),
                 "name": e.name,
                 "object": event_object(e),
             })),
@@ -296,6 +296,8 @@ fn watch_describe(
         for e in &matching {
             match e.event_type {
                 EventType::Delete => obj = None,
+                // A denial changed no object; it only joins the history.
+                EventType::Denied => {}
                 EventType::Put => {
                     if let Some(o) = event_object(e) {
                         obj = Some(o);
