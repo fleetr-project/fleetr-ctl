@@ -465,6 +465,42 @@ fn logs_need_an_existing_pod() {
     );
 }
 
+#[test]
+fn logs_historical_query_flags_build_the_exact_query() {
+    // Epoch ms and RFC 3339 both parse; selectors accumulate.
+    let q = log_query(
+        Some(parse_time("2026-12-14T03:00:00Z").unwrap()),
+        Some(2_000_000_000_000),
+        &["app=web".to_string(), "tier=".to_string()],
+    )
+    .unwrap();
+    assert_eq!(q.since_ms, Some(1_797_217_200_000));
+    assert_eq!(q.until_ms, Some(2_000_000_000_000));
+    assert_eq!(q.labels["app"], "web");
+    assert_eq!(q.labels["tier"], "");
+    // Malformed selector, repeated key and inverted window never reach a client.
+    for (since, until, selector) in [
+        (None, None, vec!["app".to_string()]),
+        (None, None, vec!["=web".to_string()]),
+        (
+            None,
+            None,
+            vec!["app=web".to_string(), "app=db".to_string()],
+        ),
+        (Some(2_000), Some(1_000), vec![]),
+    ] {
+        assert!(log_query(since, until, &selector).is_err(), "{selector:?}");
+    }
+    // End to end over the in-process fake: a historical query answers (empty)
+    // for a deleted Pod where plain logs is NotFound, and -f refuses query flags.
+    let mut c = InProcess::default();
+    assert_eq!(ok(&mut c, "logs gone --since 1000 -l app=web", ""), "");
+    assert!(ctl(&mut c, "logs gone", "").is_err());
+    assert!(ctl(&mut c, "logs gone -f --since 1000", "").is_err());
+    assert!(ctl(&mut c, "logs gone -l app", "").is_err());
+    assert!(ctl(&mut c, "logs gone --since 2000 --until 1000", "").is_err());
+}
+
 const BARE_POD: &str = r#"{"kind":"Pod","metadata":{"name":"p"},"spec":{"containers":[{"name":"a","image":"oci:/i"}]}}"#;
 
 #[test]
@@ -1241,8 +1277,8 @@ fn scale_surfaces_a_concurrent_write_as_conflict() {
         fn audit(&self, f: Option<u64>) -> Result<Vec<Event>, Error> {
             self.0.audit(f)
         }
-        fn logs(&self, p: &str) -> Result<String, Error> {
-            self.0.logs(p)
+        fn logs(&self, p: &str, q: &fleetr_api::http::LogQuery) -> Result<String, Error> {
+            self.0.logs(p, q)
         }
     }
     let mut c = InProcess::default();
@@ -1599,8 +1635,8 @@ impl Client for Shared {
     fn audit(&self, _: Option<u64>) -> Result<Vec<Event>, Error> {
         unimplemented!()
     }
-    fn logs(&self, pod: &str) -> Result<String, Error> {
-        self.0.borrow().logs(pod)
+    fn logs(&self, pod: &str, q: &fleetr_api::http::LogQuery) -> Result<String, Error> {
+        self.0.borrow().logs(pod, q)
     }
     fn list_with_rev(&self, kind: Kind) -> Result<(Vec<Value>, u64), Error> {
         self.0.borrow().list_with_rev(kind)
@@ -2198,8 +2234,8 @@ fn transports_without_watch_say_so() {
         fn audit(&self, f: Option<u64>) -> Result<Vec<Event>, Error> {
             self.0.audit(f)
         }
-        fn logs(&self, p: &str) -> Result<String, Error> {
-            self.0.logs(p)
+        fn logs(&self, p: &str, q: &fleetr_api::http::LogQuery) -> Result<String, Error> {
+            self.0.logs(p, q)
         }
     }
     let cli = Cli::try_parse_from(["ctl", "get", "pod", "-w"]).unwrap();
@@ -2556,7 +2592,7 @@ impl Client for NoCluster {
     fn audit(&self, _: Option<u64>) -> Result<Vec<Event>, Error> {
         panic!("client used")
     }
-    fn logs(&self, _: &str) -> Result<String, Error> {
+    fn logs(&self, _: &str, _: &fleetr_api::http::LogQuery) -> Result<String, Error> {
         panic!("client used")
     }
 }

@@ -19,6 +19,7 @@ mod stream;
 
 pub use client::{Client, InProcess};
 use fleetr_api::api::{Audit, Error as ApiError, Event, EventType};
+use fleetr_api::http::LogQuery;
 use fleetr_api::types::Kind;
 use serde_json::{json, Value};
 use std::fmt;
@@ -180,13 +181,28 @@ pub enum Command {
         #[arg(short = 'w', long)]
         watch: bool,
     },
-    /// Show a Pod's container output.
+    /// Show a Pod's container output. With `--since`/`--until`/`-l` this is a
+    /// historical query over the stored logs (time range and label selector):
+    /// it also answers for a deleted Pod, and prints nothing when nothing
+    /// matches. Without them it is the live output, and `-f` follows it.
     Logs {
         pod: String,
         /// After the existing output, keep printing new output until interrupted.
-        /// `-o json` prints one JSON object per line.
-        #[arg(short = 'f', long)]
+        /// `-o json` prints one JSON object per line. Live only: cannot be
+        /// combined with `--since`, `--until` or `-l`.
+        #[arg(short = 'f', long, conflicts_with_all = ["since", "until", "selector"])]
         follow: bool,
+        /// Stored logs at or after this time: RFC 3339
+        /// (`2026-12-14T03:00:00Z`, `...+09:00`) or epoch milliseconds.
+        #[arg(long, value_name = "TIME", value_parser = parse_time)]
+        since: Option<u64>,
+        /// Stored logs at or before this time (same formats as `--since`).
+        #[arg(long, value_name = "TIME", value_parser = parse_time)]
+        until: Option<u64>,
+        /// Label selector pair `key=value` the stored logs must carry
+        /// (repeatable; every pair must match).
+        #[arg(short = 'l', long = "selector", value_name = "KEY=VALUE")]
+        selector: Vec<String>,
     },
     /// Show who changed what and why.
     Audit {
@@ -304,6 +320,42 @@ pub fn parse_time(s: &str) -> Result<u64, String> {
         });
     }
     parse_rfc3339(s).ok_or_else(|| format!("invalid time {s:?}: {TIME_FORMATS}"))
+}
+
+/// `--since`/`--until`/`-l` values -> the historical [`LogQuery`], rejecting
+/// a malformed selector, a repeated key, and an inverted window before any
+/// client call, so a typo never reaches the server as a different query.
+fn log_query(
+    since: Option<u64>,
+    until: Option<u64>,
+    selector: &[String],
+) -> Result<LogQuery, Error> {
+    let mut labels = std::collections::BTreeMap::new();
+    for pair in selector {
+        let (key, value) = pair.split_once('=').ok_or_else(|| {
+            Error::Manifest(format!("invalid selector {pair:?}: expected key=value"))
+        })?;
+        if key.is_empty() {
+            return Err(Error::Manifest(format!(
+                "invalid selector {pair:?}: empty key"
+            )));
+        }
+        if labels.insert(key.to_string(), value.to_string()).is_some() {
+            return Err(Error::Manifest(format!(
+                "invalid selector: key {key:?} given twice"
+            )));
+        }
+    }
+    let query = LogQuery {
+        since_ms: since,
+        until_ms: until,
+        labels,
+    };
+    query.validate().map_err(|e| match e {
+        fleetr_api::http::ClientError::BadRequest(m) => Error::Manifest(m),
+        other => Error::Manifest(format!("{other:?}")),
+    })?;
+    Ok(query)
 }
 
 fn parse_rfc3339(s: &str) -> Option<u64> {
@@ -563,11 +615,17 @@ pub fn run(
                 cli.output,
             ))
         }
-        Command::Logs { ref pod, follow } => {
+        Command::Logs {
+            ref pod,
+            follow,
+            since,
+            until,
+            ref selector,
+        } => {
             if follow {
                 return Err(streaming_only("logs -f"));
             }
-            client.logs(pod)
+            client.logs(pod, &log_query(since, until, selector)?)
         }
         Command::Audit {
             from_rev,

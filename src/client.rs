@@ -4,6 +4,7 @@
 
 use crate::Error;
 use fleetr_api::api::{Api, Audit, Event, Resource};
+use fleetr_api::http::LogQuery;
 use fleetr_api::types::{
     Binding, Deployment, Ingress, Kind, Lease, Node, Pod, Reason, Role, Service, ValidationError,
     Volume, VolumeClaim,
@@ -23,7 +24,10 @@ pub trait Client {
     fn revision_at_time(&self, at_ms: u64) -> Result<u64, Error>;
     /// Every write after `from` (from the oldest retained revision when `None`).
     fn audit(&self, from: Option<u64>) -> Result<Vec<Event>, Error>;
-    fn logs(&self, pod: &str) -> Result<String, Error>;
+    /// The Pod's container output; a non-empty `query` is a historical
+    /// stored-log query (time range + label selector, fleetr#145) that also
+    /// answers for a deleted Pod, empty when nothing matches.
+    fn logs(&self, pod: &str, query: &LogQuery) -> Result<String, Error>;
     /// The objects of `kind` now, with the revision they were read at. Watching from that
     /// revision with [`Client::events_after`] misses nothing and repeats nothing.
     // shortcut: only `InProcess` streams; the network client (fleetr `NetClient`) needs a
@@ -203,7 +207,13 @@ impl Client for InProcess {
         Ok((events, w.last))
     }
 
-    fn logs(&self, pod: &str) -> Result<String, Error> {
+    fn logs(&self, pod: &str, query: &LogQuery) -> Result<String, Error> {
+        if !query.is_empty() {
+            // The in-process fake holds no stored history (no timestamps or
+            // label snapshots), so a historical query matches nothing; it
+            // still answers for a deleted Pod, like the real route.
+            return Ok(String::new());
+        }
         self.api.get::<Pod>(pod, None)?;
         Ok(self.logs.get(pod).cloned().unwrap_or_default())
     }

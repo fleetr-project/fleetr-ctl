@@ -91,6 +91,7 @@ pub fn stream(
         Command::Logs {
             ref pod,
             follow: true,
+            ..
         } => follow_logs(client, pod, cli.output, emit, idle),
         _ => Err(Error::Manifest(
             "this command does not stream; use `run`".into(),
@@ -356,7 +357,7 @@ fn follow_logs(
     idle: &mut dyn FnMut() -> Flow,
 ) -> Result<(), Error> {
     let mut out = LogOutput::new(pod, output);
-    let mut seen = client.logs(pod)?;
+    let mut seen = client.logs(pod, &fleetr_api::http::LogQuery::default())?;
     if out.text(&seen, emit) == Flow::Stop {
         return Ok(());
     }
@@ -365,7 +366,7 @@ fn follow_logs(
             out.finish(emit);
             return Ok(());
         }
-        let current = match client.logs(pod) {
+        let current = match client.logs(pod, &fleetr_api::http::LogQuery::default()) {
             Ok(current) => current,
             Err(e) => {
                 // The Pod was deleted, its logs were reclaimed, or the agent became
