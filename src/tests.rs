@@ -131,11 +131,11 @@ fn get_table_json_and_time_travel() {
     ok(&mut c, "apply -f m", &DEPLOY.replace(":2,", ":5,"));
     assert_eq!(
         ok(&mut c, "get deploy", ""),
-        "NAME  REPLICAS  READY  REV\nweb   5         0      2\n"
+        "NAME  REPLICAS  READY  STATE  REV\nweb   5         0      -      2\n"
     );
     assert_eq!(
         ok(&mut c, "get deployments web --at-rev 1", ""),
-        "NAME  REPLICAS  READY  REV\nweb   2         0      1\n"
+        "NAME  REPLICAS  READY  STATE  REV\nweb   2         0      -      1\n"
     );
     let one: Value = serde_json::from_str(&ok(&mut c, "get deployment web -o json", "")).unwrap();
     assert_eq!(one["spec"]["replicas"], 5);
@@ -990,8 +990,12 @@ fn at_time_matches_at_rev_for_get_list_and_json() {
             assert_eq!(by_time, by_rev, "{cmd} at {time}");
         }
     }
-    assert!(ok(&mut c, "get deployment web --at-time 1500", "").contains("2         0      1"));
-    assert!(ok(&mut c, "get deployment web --at-time 2000", "").contains("5         0      2"));
+    assert!(
+        ok(&mut c, "get deployment web --at-time 1500", "").contains("2         0      -      1")
+    );
+    assert!(
+        ok(&mut c, "get deployment web --at-time 2000", "").contains("5         0      -      2")
+    );
     // Before the first write nothing existed.
     assert_eq!(
         ctl(&mut c, "get deployment web --at-time 999", "")
@@ -1001,7 +1005,7 @@ fn at_time_matches_at_rev_for_get_list_and_json() {
     );
     assert_eq!(
         ok(&mut c, "get deployment --at-time 999", ""),
-        "NAME  REPLICAS  READY  REV\n"
+        "NAME  REPLICAS  READY  STATE  REV\n"
     );
 }
 
@@ -1016,7 +1020,7 @@ fn at_time_rfc3339_forms_agree_with_epoch_ms() {
     ] {
         assert_eq!(parse_time(t), Ok(1500), "{t}");
         assert!(ok(&mut c, &format!("get deployment web --at-time {t}"), "")
-            .contains("2         0      1"));
+            .contains("2         0      -      1"));
     }
     // Known fixed point: 2026-12-14T03:00:00+09:00 == 2026-12-13T18:00:00Z.
     assert_eq!(parse_time("2026-12-13T18:00:00Z"), Ok(1_797_184_800_000));
@@ -1659,9 +1663,9 @@ fn get_watch_prints_snapshot_then_each_change_in_revision_order() {
     assert_eq!(
         out,
         [
-            "NAME  REPLICAS  READY  REV\nweb   2         0      1\n",
-            "rev 2 put deployment/web REPLICAS=5 READY=0\n",
-            "rev 3 put deployment/web2 REPLICAS=1 READY=0\n",
+            "NAME  REPLICAS  READY  STATE  REV\nweb   2         0      -      1\n",
+            "rev 2 put deployment/web REPLICAS=5 READY=0 STATE=-\n",
+            "rev 3 put deployment/web2 REPLICAS=1 READY=0 STATE=-\n",
             "rev 4 delete deployment/web\n",
         ]
     );
@@ -1678,7 +1682,10 @@ fn get_watch_of_one_name_ignores_other_objects_and_missing_name_errors() {
     let (out, r) = streamed(c, "get deployment web -w", steps);
     r.unwrap();
     assert_eq!(out.len(), 2, "{out:?}");
-    assert_eq!(out[1], "rev 3 put deployment/web REPLICAS=7 READY=0\n");
+    assert_eq!(
+        out[1],
+        "rev 3 put deployment/web REPLICAS=7 READY=0 STATE=-\n"
+    );
 
     let (out, r) = streamed(InProcess::default(), "get deployment web -w", vec![]);
     assert!(matches!(r, Err(Error::Api(ApiError::NotFound))), "{r:?}");
@@ -2704,4 +2711,44 @@ fn help_states_the_client_side_boundary() {
         assert!(sub.contains("manifest"), "{name}: {sub}");
     }
     assert!(help.contains("validate") && help.contains("render"));
+}
+
+#[test]
+fn get_deployment_shows_asleep_state_and_never_sleep_note() {
+    // Opted in, idle window 300s; no Service yet.
+    let deploy = DEPLOY.replace(
+        "\"replicas\":2,",
+        "\"replicas\":2,\"scaleToZero\":{\"idleAfterSeconds\":300,\"wakeReplicas\":1},",
+    );
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", &deploy);
+    // Awake and unselected: AWAKE with the window, plus the note that
+    // nothing can wake it so it will never sleep.
+    let out = ok(&mut c, "get deployment", "");
+    assert!(out.contains("AWAKE (idle 300s)"), "{out}");
+    assert!(
+        out.contains(
+            "deployment/web: scaleToZero is set but no Service selects it; \
+             it will never sleep"
+        ),
+        "{out}"
+    );
+    // Asleep at 0/0 reads ASLEEP, distinct from broken at 0/0.
+    let mut d: Deployment = c.api.get("web", None).unwrap();
+    d.status.scaled_to_zero = true;
+    d.status.scaled_to_zero_since_ms = 42;
+    c.api.update_status(d, Audit::new("ctrl", None)).unwrap();
+    let out = ok(&mut c, "get deployment web", "");
+    assert!(out.contains("ASLEEP (idle 300s)"), "{out}");
+    // A selecting Service removes the note; the state stays.
+    ok(&mut c, "apply -f m", SERVICE);
+    let out = ok(&mut c, "get deployment", "");
+    assert!(out.contains("ASLEEP (idle 300s)"), "{out}");
+    assert!(!out.contains("never sleep"), "{out}");
+    // Not opted in: STATE is `-` and no note, Service or not.
+    let mut c = InProcess::default();
+    ok(&mut c, "apply -f m", DEPLOY);
+    let out = ok(&mut c, "get deployment", "");
+    assert!(out.contains(" - "), "{out}");
+    assert!(!out.contains("never sleep"), "{out}");
 }

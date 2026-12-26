@@ -440,7 +440,23 @@ pub fn run(
             Ok(match (cli.output, name) {
                 (Output::Json, Some(_)) => pretty(&objs[0]),
                 (Output::Json, None) => pretty(&Value::Array(objs)),
-                (Output::Table, _) => object_table(kind, &objs),
+                (Output::Table, _) => {
+                    let mut out = object_table(kind, &objs);
+                    // An opted-in Deployment no Service selects can never
+                    // sleep (docs/scale-to-zero.md sections 2 and 6); say
+                    // so instead of silently staying awake. Best effort:
+                    // an identity that may not list Services still gets
+                    // the table, just without the notes.
+                    if kind == Kind::Deployment && objs.iter().any(opted_in) {
+                        if let Ok(services) = client.list(Kind::Service, at_rev) {
+                            for note in scale_to_zero_notes(&objs, &services) {
+                                out += &note;
+                                out += "\n";
+                            }
+                        }
+                    }
+                    out
+                }
             })
         }
         Command::Delete {
@@ -1117,6 +1133,8 @@ fn columns(kind: Kind) -> &'static [(&'static str, &'static str)] {
             ("NAME", "/metadata/name"),
             ("REPLICAS", "/spec/replicas"),
             ("READY", "/status/readyReplicas"),
+            // Computed, not a JSON pointer: see `deployment_state`.
+            ("STATE", ""),
             ("REV", "/metadata/resourceVersion"),
         ],
         Kind::Service => &[
@@ -1162,9 +1180,70 @@ fn object_table(kind: Kind, objs: &[Value]) -> String {
     let cols = columns(kind);
     let rows = objs
         .iter()
-        .map(|o| cols.iter().map(|(_, p)| cell(o, p)).collect())
+        .map(|o| cols.iter().map(|(h, p)| column_cell(h, p, o)).collect())
         .collect();
     table(&cols.iter().map(|(h, _)| *h).collect::<Vec<_>>(), rows)
+}
+
+/// One table/watch cell: the JSON pointer's value, except the
+/// computed Deployment STATE column (empty pointer).
+pub(crate) fn column_cell(head: &str, pointer: &str, o: &Value) -> String {
+    if head == "STATE" {
+        deployment_state(o)
+    } else {
+        cell(o, pointer)
+    }
+}
+
+/// Whether a Deployment JSON object opted in to scale-to-zero. The
+/// field serializes as `null` when absent, so presence is not enough.
+fn opted_in(o: &Value) -> bool {
+    o.pointer("/spec/scaleToZero").is_some_and(|v| !v.is_null())
+}
+
+/// The scale-to-zero state of a Deployment for the STATE column
+/// (docs/scale-to-zero.md section 6): `ASLEEP` distinguishes a
+/// Deployment sleeping at 0/0 from a broken one at 0/0, and the idle
+/// window rides along so the operator sees when it would sleep.
+fn deployment_state(o: &Value) -> String {
+    let Some(idle) = o.pointer("/spec/scaleToZero/idleAfterSeconds") else {
+        return "-".into();
+    };
+    let state = if o.pointer("/status/scaledToZero") == Some(&Value::Bool(true)) {
+        "ASLEEP"
+    } else {
+        "AWAKE"
+    };
+    format!("{state} (idle {idle}s)")
+}
+
+/// One note per opted-in Deployment that can never sleep because no
+/// Service selector is a subset of its template labels: nothing could
+/// wake it, so it stays awake (docs/scale-to-zero.md section 2).
+fn scale_to_zero_notes(deployments: &[Value], services: &[Value]) -> Vec<String> {
+    deployments
+        .iter()
+        .filter(|d| opted_in(d))
+        .filter(|d| {
+            let labels = d.pointer("/spec/template/labels");
+            !services.iter().any(|svc| {
+                svc.pointer("/spec/selector")
+                    .and_then(Value::as_object)
+                    .is_some_and(|selector| {
+                        selector
+                            .iter()
+                            .all(|(k, v)| labels.and_then(|l| l.get(k)) == Some(v))
+                    })
+            })
+        })
+        .map(|d| {
+            format!(
+                "deployment/{}: scaleToZero is set but no Service selects it; \
+                 it will never sleep",
+                cell(d, "/metadata/name")
+            )
+        })
+        .collect()
 }
 
 pub(crate) fn event_type(e: &Event) -> &'static str {
