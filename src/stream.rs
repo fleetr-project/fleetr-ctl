@@ -25,8 +25,8 @@
 //! half is aligned on that overlap, so the common cap-slide case repeats nothing.
 
 use crate::{
-    audit_line, audit_table, audit_widths, cell, describe_render, describe_value, object_table,
-    Client,
+    audit_line, audit_table, audit_widths, column_cell, describe_render, describe_value,
+    object_table, Client,
 };
 use crate::{columns, event_json, event_type, kind_name, Cli, Command, Error, Output};
 use fleetr_api::api::{Error as ApiError, Event, EventType};
@@ -198,7 +198,7 @@ fn change_line(kind: Kind, e: &Event) -> String {
         let obj = &obj;
         for (head, pointer) in columns(kind) {
             if !matches!(*head, "NAME" | "REV") {
-                line += &format!(" {head}={}", cell(obj, pointer));
+                line += &format!(" {head}={}", column_cell(head, pointer, obj));
             }
         }
     }
