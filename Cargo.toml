@@ -15,3 +15,6 @@ fleetr-schema = { git = "https://github.com/fleetr-project/fleetr-schema", branc
 # Pinned by tag (docs/poc-kcl.md in the integration repo); never track a branch.
 # Depend on kcl-api directly: its former wrapper crate lives in a ~3 GB repository.
 kcl-api = { git = "https://github.com/kcl-lang/kcl", version = "0.13.3", tag = "v0.13.3" }
+
+[patch."https://github.com/fleetr-project/fleetr-api"]
+fleetr-api = { path = "/home/hatch/workspace/worktrees/fleetr-api-80" }

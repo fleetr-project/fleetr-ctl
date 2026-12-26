@@ -5,8 +5,8 @@
 use crate::Error;
 use fleetr_api::api::{Api, Audit, Event, Resource};
 use fleetr_api::types::{
-    Deployment, Ingress, Kind, Lease, Node, Pod, Reason, Service, ValidationError, Volume,
-    VolumeClaim,
+    Binding, Deployment, Ingress, Kind, Lease, Node, Pod, Reason, Role, Service, ValidationError,
+    Volume, VolumeClaim,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -81,6 +81,14 @@ macro_rules! by_kind {
             }
             Kind::VolumeClaim => {
                 type $t = VolumeClaim;
+                $body
+            }
+            Kind::Role => {
+                type $t = Role;
+                $body
+            }
+            Kind::Binding => {
+                type $t = Binding;
                 $body
             }
         }
