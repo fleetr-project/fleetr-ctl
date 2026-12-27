@@ -4,7 +4,7 @@
 
 use crate::Error;
 use fleetr_api::api::{Api, Audit, Event, Resource};
-use fleetr_api::http::LogQuery;
+use fleetr_api::http::{LogQuery, MetricsQuery, MetricsReport};
 use fleetr_api::types::{
     Binding, Deployment, Ingress, Kind, Lease, Node, Pod, Reason, Role, Service, ValidationError,
     Volume, VolumeClaim,
@@ -28,6 +28,10 @@ pub trait Client {
     /// stored-log query (time range + label selector, fleetr#145) that also
     /// answers for a deleted Pod, empty when nothing matches.
     fn logs(&self, pod: &str, query: &LogQuery) -> Result<String, Error>;
+    /// Pod/Node usage over the query window (fleetr#147). Missing
+    /// measurements stay `None` and unreachable Nodes are named in
+    /// `unavailable`; neither is fabricated as zero or dropped.
+    fn top(&self, query: &MetricsQuery) -> Result<MetricsReport, Error>;
     /// The objects of `kind` now, with the revision they were read at. Watching from that
     /// revision with [`Client::events_after`] misses nothing and repeats nothing.
     // shortcut: only `InProcess` streams; the network client (fleetr `NetClient`) needs a
@@ -152,6 +156,9 @@ pub fn validate_update(kind: Kind, obj: &Value, existing: &Value) -> Result<(), 
 pub struct InProcess {
     pub api: Api,
     pub logs: BTreeMap<String, String>,
+    /// Seeded metrics report `top` answers with; `None` means no metrics
+    /// source, which `top` reports as an error rather than empty usage.
+    pub metrics: Option<MetricsReport>,
 }
 
 impl Client for InProcess {
@@ -216,5 +223,14 @@ impl Client for InProcess {
         }
         self.api.get::<Pod>(pod, None)?;
         Ok(self.logs.get(pod).cloned().unwrap_or_default())
+    }
+
+    fn top(&self, query: &MetricsQuery) -> Result<MetricsReport, Error> {
+        let mut report = self.metrics.clone().ok_or_else(|| {
+            Error::Manifest("metrics are not available from this transport yet".into())
+        })?;
+        // Echo the queried window, as the metrics route does.
+        report.window_ms = query.window_ms;
+        Ok(report)
     }
 }
