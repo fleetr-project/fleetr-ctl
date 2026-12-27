@@ -1,4 +1,4 @@
-//! CLI library behind 'fleetr ctl': apply, get, delete, logs, audit, describe.
+//! CLI library behind 'fleetr ctl': apply, get, delete, logs, audit, describe, top.
 //!
 //! Sans-IO: [`run`] takes parsed arguments, a [`Client`] and a file reader, and
 //! returns the text to print. The `fleetr` binary owns stdin/stdout and the network.
@@ -19,7 +19,7 @@ mod stream;
 
 pub use client::{Client, InProcess};
 use fleetr_api::api::{Audit, Error as ApiError, Event, EventType};
-use fleetr_api::http::LogQuery;
+use fleetr_api::http::{LogQuery, MetricsQuery, MetricsReport};
 use fleetr_api::types::Kind;
 use serde_json::{json, Value};
 use std::fmt;
@@ -204,6 +204,18 @@ pub enum Command {
         #[arg(short = 'l', long = "selector", value_name = "KEY=VALUE")]
         selector: Vec<String>,
     },
+    /// Show current Pod or Node usage (CPU, memory) over a trailing window.
+    /// Missing measurements render `-`, never 0; a stale sample is marked
+    /// `STALE` with its age, and Nodes that could not be reached are listed
+    /// as unavailable after the table.
+    Top {
+        /// What to show (default: pods).
+        #[arg(value_enum, default_value_t = TopTarget::Pods)]
+        target: TopTarget,
+        /// Trailing window in seconds (1..=3600).
+        #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+        window: u64,
+    },
     /// Show who changed what and why.
     Audit {
         /// Only writes after this revision.
@@ -217,6 +229,13 @@ pub enum Command {
         #[arg(long)]
         follow: bool,
     },
+}
+
+/// What `top` lists.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopTarget {
+    Pods,
+    Nodes,
 }
 
 /// How many audit events `describe` shows unless told otherwise.
@@ -626,6 +645,29 @@ pub fn run(
                 return Err(streaming_only("logs -f"));
             }
             client.logs(pod, &log_query(since, until, selector)?)
+        }
+        Command::Top { target, window } => {
+            // Reject an out-of-range window before calling the client, so a
+            // typo never reaches the server as a different query.
+            if !(1..=3600).contains(&window) {
+                return Err(Error::Manifest(format!(
+                    "--window must be between 1 and 3600 seconds (got {window})"
+                )));
+            }
+            let query = MetricsQuery {
+                window_ms: window * 1000,
+            };
+            query.validate().map_err(|e| match e {
+                fleetr_api::http::ClientError::BadRequest(m) => Error::Manifest(m),
+                other => Error::Manifest(format!("{other:?}")),
+            })?;
+            let report = client.top(&query)?;
+            Ok(match cli.output {
+                Output::Json => pretty(
+                    &serde_json::to_value(&report).expect("metrics report always serializes"),
+                ),
+                Output::Table => top_table(target, &report),
+            })
         }
         Command::Audit {
             from_rev,
@@ -1432,6 +1474,146 @@ fn audit_row(e: &Event) -> Vec<String> {
             .or_else(|| e.audit.reason.clone())
             .unwrap_or_default(),
     ]
+}
+
+/// One `top` table plus the unavailable Nodes, listed after it so a
+/// partial report never looks complete.
+fn top_table(target: TopTarget, report: &MetricsReport) -> String {
+    let mut out = match target {
+        TopTarget::Pods => {
+            let mut pods: Vec<_> = report.pods.iter().collect();
+            // Highest CPU first; a missing measurement sorts last, never as
+            // zero. Name breaks ties so the order is deterministic.
+            pods.sort_by(|a, b| {
+                let key = |p: &&fleetr_api::http::PodUsage| p.cpu_millis.filter(|v| v.is_finite());
+                match (key(a), key(b)) {
+                    (Some(x), Some(y)) => y
+                        .partial_cmp(&x)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.pod.cmp(&b.pod)),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.pod.cmp(&b.pod),
+                }
+            });
+            let rows = pods
+                .iter()
+                .map(|p| {
+                    vec![
+                        p.pod.clone(),
+                        p.node.clone(),
+                        fmt_num(p.cpu_millis),
+                        fmt_mem(p.memory_bytes),
+                        fmt_mem(p.memory_mean_bytes),
+                        fmt_num(p.restarts),
+                        fmt_age(p.sample_age_ms, p.stale),
+                    ]
+                })
+                .collect();
+            table(
+                &[
+                    "POD",
+                    "NODE",
+                    "CPU(m)",
+                    "MEMORY",
+                    "MEMORY-MEAN",
+                    "RESTARTS",
+                    "AGE",
+                ],
+                rows,
+            )
+        }
+        TopTarget::Nodes => {
+            let mut nodes: Vec<_> = report.nodes.iter().collect();
+            nodes.sort_by(|a, b| a.node.cmp(&b.node));
+            let rows = nodes
+                .iter()
+                .map(|n| {
+                    vec![
+                        n.node.clone(),
+                        fmt_num(n.cpu_capacity_millis),
+                        fmt_mem(n.memory_bytes),
+                        fmt_mem(n.memory_capacity_bytes),
+                        fmt_num(n.pods_running),
+                        fmt_age(n.sample_age_ms, n.stale),
+                    ]
+                })
+                .collect();
+            table(
+                &[
+                    "NODE",
+                    "CPU-CAPACITY(m)",
+                    "MEMORY",
+                    "MEMORY-CAPACITY",
+                    "PODS",
+                    "AGE",
+                ],
+                rows,
+            )
+        }
+    };
+    for node in &report.unavailable {
+        out += &format!("unavailable: {node}\n");
+    }
+    out
+}
+
+/// A measurement, or `-` when it was not reported (never a fabricated 0).
+fn fmt_num(v: Option<f64>) -> String {
+    match v {
+        Some(v) if v.is_finite() => {
+            if v.fract() == 0.0 {
+                format!("{v:.0}")
+            } else {
+                format!("{v:.1}")
+            }
+        }
+        _ => "-".into(),
+    }
+}
+
+/// Memory bytes humanized in binary units (Ki/Mi/Gi/Ti), or `-` when not
+/// reported.
+fn fmt_mem(v: Option<f64>) -> String {
+    let Some(v) = v.filter(|v| v.is_finite() && *v >= 0.0) else {
+        return "-".into();
+    };
+    const UNITS: [&str; 5] = ["B", "Ki", "Mi", "Gi", "Ti"];
+    let mut value = v;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let text = format!("{value:.1}");
+    format!(
+        "{}{}",
+        text.strip_suffix(".0").unwrap_or(&text),
+        UNITS[unit]
+    )
+}
+
+/// Sample age humanized (s/m/h). A stale sample is marked `STALE` with its
+/// age so it is never read as current; a missing age is `-`.
+fn fmt_age(age_ms: Option<u64>, stale: bool) -> String {
+    let age = match age_ms {
+        Some(ms) => {
+            let secs = ms / 1000;
+            if secs < 60 {
+                format!("{secs}s")
+            } else if secs < 3600 {
+                format!("{}m", secs / 60)
+            } else {
+                format!("{}h", secs / 3600)
+            }
+        }
+        None => "-".into(),
+    };
+    if stale {
+        format!("STALE {age}")
+    } else {
+        age
+    }
 }
 
 fn audit_table(events: &[Event]) -> String {

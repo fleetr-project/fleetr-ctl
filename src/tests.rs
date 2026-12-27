@@ -1280,6 +1280,12 @@ fn scale_surfaces_a_concurrent_write_as_conflict() {
         fn logs(&self, p: &str, q: &fleetr_api::http::LogQuery) -> Result<String, Error> {
             self.0.logs(p, q)
         }
+        fn top(
+            &self,
+            q: &fleetr_api::http::MetricsQuery,
+        ) -> Result<fleetr_api::http::MetricsReport, Error> {
+            self.0.top(q)
+        }
     }
     let mut c = InProcess::default();
     ok(&mut c, "apply -f m", DEPLOY);
@@ -1637,6 +1643,12 @@ impl Client for Shared {
     }
     fn logs(&self, pod: &str, q: &fleetr_api::http::LogQuery) -> Result<String, Error> {
         self.0.borrow().logs(pod, q)
+    }
+    fn top(
+        &self,
+        q: &fleetr_api::http::MetricsQuery,
+    ) -> Result<fleetr_api::http::MetricsReport, Error> {
+        self.0.borrow().top(q)
     }
     fn list_with_rev(&self, kind: Kind) -> Result<(Vec<Value>, u64), Error> {
         self.0.borrow().list_with_rev(kind)
@@ -2237,6 +2249,12 @@ fn transports_without_watch_say_so() {
         fn logs(&self, p: &str, q: &fleetr_api::http::LogQuery) -> Result<String, Error> {
             self.0.logs(p, q)
         }
+        fn top(
+            &self,
+            q: &fleetr_api::http::MetricsQuery,
+        ) -> Result<fleetr_api::http::MetricsReport, Error> {
+            self.0.top(q)
+        }
     }
     let cli = Cli::try_parse_from(["ctl", "get", "pod", "-w"]).unwrap();
     let err = stream(
@@ -2595,6 +2613,12 @@ impl Client for NoCluster {
     fn logs(&self, _: &str, _: &fleetr_api::http::LogQuery) -> Result<String, Error> {
         panic!("client used")
     }
+    fn top(
+        &self,
+        _: &fleetr_api::http::MetricsQuery,
+    ) -> Result<fleetr_api::http::MetricsReport, Error> {
+        panic!("client used")
+    }
 }
 
 fn offline(args: &str, manifest: &str) -> Result<String, Error> {
@@ -2787,4 +2811,251 @@ fn get_deployment_shows_asleep_state_and_never_sleep_note() {
     let out = ok(&mut c, "get deployment", "");
     assert!(out.contains(" - "), "{out}");
     assert!(!out.contains("never sleep"), "{out}");
+}
+
+// ---- top: Pod/Node usage with stale marking (fleetr#147) ----
+
+/// A client answering `top` with a seeded report and recording the query,
+/// so a test can prove an invalid window never reaches the client.
+struct TopClient {
+    report: fleetr_api::http::MetricsReport,
+    calls: std::cell::Cell<usize>,
+    window_ms: std::cell::Cell<u64>,
+}
+
+impl TopClient {
+    fn new(report: fleetr_api::http::MetricsReport) -> Self {
+        TopClient {
+            report,
+            calls: std::cell::Cell::new(0),
+            window_ms: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl Client for TopClient {
+    fn get(&self, _: Kind, _: &str, _: Option<u64>) -> Result<Value, Error> {
+        unimplemented!()
+    }
+    fn list(&self, _: Kind, _: Option<u64>) -> Result<Vec<Value>, Error> {
+        unimplemented!()
+    }
+    fn create(&mut self, _: Kind, _: Value, _: Audit) -> Result<Value, Error> {
+        unimplemented!()
+    }
+    fn update(&mut self, _: Kind, _: Value, _: Audit) -> Result<Value, Error> {
+        unimplemented!()
+    }
+    fn delete(&mut self, _: Kind, _: &str, _: Audit) -> Result<u64, Error> {
+        unimplemented!()
+    }
+    fn revision_at_time(&self, _: u64) -> Result<u64, Error> {
+        unimplemented!()
+    }
+    fn audit(&self, _: Option<u64>) -> Result<Vec<Event>, Error> {
+        unimplemented!()
+    }
+    fn logs(&self, _: &str, _: &fleetr_api::http::LogQuery) -> Result<String, Error> {
+        unimplemented!()
+    }
+    fn top(
+        &self,
+        q: &fleetr_api::http::MetricsQuery,
+    ) -> Result<fleetr_api::http::MetricsReport, Error> {
+        self.calls.set(self.calls.get() + 1);
+        self.window_ms.set(q.window_ms);
+        Ok(self.report.clone())
+    }
+}
+
+fn top_run(c: &mut TopClient, args: &str) -> Result<String, Error> {
+    let cli = Cli::try_parse_from(std::iter::once("ctl").chain(args.split_whitespace()))
+        .map_err(|e| Error::Manifest(e.to_string()))?;
+    run(cli, c, &mut |_| unreachable!())
+}
+
+/// Seeded report: pods deliberately unsorted, one stale, one with every
+/// measurement missing, and one unreachable Node.
+fn seeded_report() -> fleetr_api::http::MetricsReport {
+    use fleetr_api::http::{NodeUsage, PodUsage};
+    let mib = 1024.0 * 1024.0;
+    fleetr_api::http::MetricsReport {
+        generated_at_ms: 1_000_000,
+        window_ms: 60_000,
+        pods: vec![
+            PodUsage {
+                pod: "web".into(),
+                node: "node-a".into(),
+                cpu_millis: Some(100.0),
+                memory_bytes: Some(512.0 * mib),
+                memory_mean_bytes: Some(256.0 * mib),
+                restarts: Some(2.0),
+                sample_age_ms: Some(5_000),
+                stale: false,
+            },
+            PodUsage {
+                pod: "db".into(),
+                node: "node-b".into(),
+                cpu_millis: Some(1500.0),
+                memory_bytes: Some(1.5 * 1024.0 * mib),
+                memory_mean_bytes: None,
+                restarts: None,
+                sample_age_ms: Some(120_000),
+                stale: true,
+            },
+            PodUsage {
+                pod: "idle".into(),
+                node: "node-a".into(),
+                cpu_millis: None,
+                memory_bytes: None,
+                memory_mean_bytes: None,
+                restarts: None,
+                sample_age_ms: None,
+                stale: false,
+            },
+        ],
+        nodes: vec![
+            NodeUsage {
+                node: "node-b".into(),
+                cpu_capacity_millis: Some(4000.0),
+                memory_capacity_bytes: Some(8.0 * 1024.0 * mib),
+                memory_bytes: Some(2.0 * 1024.0 * mib),
+                pods_running: Some(3.0),
+                sample_age_ms: Some(7_200_000),
+                stale: true,
+            },
+            NodeUsage {
+                node: "node-a".into(),
+                cpu_capacity_millis: Some(2000.0),
+                memory_capacity_bytes: None,
+                memory_bytes: Some(512.0 * 1024.0),
+                pods_running: None,
+                sample_age_ms: Some(3_000),
+                stale: false,
+            },
+        ],
+        unavailable: vec!["node-c".into()],
+    }
+}
+
+#[test]
+fn top_pods_sorted_by_cpu_desc_missing_last_stale_marked() {
+    let mut c = TopClient::new(seeded_report());
+    let out = top_run(&mut c, "top").unwrap();
+    // Default target is pods and the default window is 60s.
+    assert_eq!(c.window_ms.get(), 60_000);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("POD") && lines[0].contains("CPU(m)") && lines[0].contains("AGE"),
+        "{out}"
+    );
+    // CPU descending (db 1500 before web 100), missing CPU last: an
+    // ascending sort or missing-as-zero would put idle first or second.
+    assert!(lines[1].starts_with("db"), "{out}");
+    assert!(lines[2].starts_with("web"), "{out}");
+    assert!(lines[3].starts_with("idle"), "{out}");
+    // Stale is marked with its age, never shown as a current 2m.
+    assert!(lines[1].contains("STALE 2m"), "{out}");
+    assert!(
+        !lines[2].contains("STALE") && lines[2].contains("5s"),
+        "{out}"
+    );
+    // Humanized memory; missing measurements are `-`, never 0.
+    assert!(lines[1].contains("1.5Gi"), "{out}");
+    assert!(
+        lines[2].contains("512Mi") && lines[2].contains("256Mi"),
+        "{out}"
+    );
+    assert!(!lines[3].contains('0'), "missing rendered as zero: {out}");
+    assert_eq!(
+        lines[3].split_whitespace().filter(|c| *c == "-").count(),
+        5,
+        "{out}"
+    );
+    // The unreachable Node is listed after the table, not dropped.
+    assert_eq!(lines[4], "unavailable: node-c", "{out}");
+}
+
+#[test]
+fn top_nodes_sorted_by_name_with_unavailable() {
+    let mut c = TopClient::new(seeded_report());
+    let out = top_run(&mut c, "top nodes --window 30").unwrap();
+    assert_eq!(c.window_ms.get(), 30_000);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].contains("CPU-CAPACITY(m)") && lines[0].contains("MEMORY-CAPACITY"),
+        "{out}"
+    );
+    assert!(lines[1].starts_with("node-a"), "{out}");
+    assert!(lines[2].starts_with("node-b"), "{out}");
+    // 512Ki humanized; missing capacity and pod count are `-`, not 0.
+    assert!(lines[1].contains("512Ki"), "{out}");
+    assert_eq!(
+        lines[1].split_whitespace().filter(|c| *c == "-").count(),
+        2,
+        "{out}"
+    );
+    assert!(
+        lines[2].contains("8Gi") && lines[2].contains("STALE 2h"),
+        "{out}"
+    );
+    assert_eq!(lines[3], "unavailable: node-c", "{out}");
+}
+
+#[test]
+fn top_rejects_invalid_window_before_calling_client() {
+    let mut c = TopClient::new(seeded_report());
+    for args in [
+        "top --window 0",
+        "top pods --window 3601",
+        "top nodes --window 99999",
+    ] {
+        let err = top_run(&mut c, args).unwrap_err().to_string();
+        assert!(err.contains("--window"), "{args}: {err}");
+    }
+    assert_eq!(c.calls.get(), 0, "invalid window reached the client");
+    // The bounds themselves are accepted and converted to milliseconds.
+    top_run(&mut c, "top --window 1").unwrap();
+    assert_eq!(c.window_ms.get(), 1_000);
+    top_run(&mut c, "top --window 3600").unwrap();
+    assert_eq!(c.window_ms.get(), 3_600_000);
+    // An unknown target is a parse error, also before any client call.
+    assert!(top_run(&mut c, "top bogus").is_err());
+    assert_eq!(c.calls.get(), 2);
+}
+
+#[test]
+fn top_json_and_in_process_seeding() {
+    let mut c = TopClient::new(seeded_report());
+    let out = top_run(&mut c, "-o json top").unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["unavailable"], json!(["node-c"]));
+    assert_eq!(v["pods"][1]["stale"], json!(true));
+    // The in-process client answers from its seeded report and echoes the
+    // queried window; unseeded it errors instead of inventing usage.
+    let mut c = InProcess::default();
+    assert!(ctl(&mut c, "top", "").is_err());
+    c.metrics = Some(seeded_report());
+    let out = ok(&mut c, "top pods --window 10", "");
+    assert!(
+        out.contains("STALE 2m") && out.contains("unavailable: node-c"),
+        "{out}"
+    );
+}
+
+#[test]
+fn top_humanizes_memory_and_ages() {
+    assert_eq!(fmt_mem(Some(512.0)), "512B");
+    assert_eq!(fmt_mem(Some(2048.0)), "2Ki");
+    assert_eq!(fmt_mem(Some(3.0 * 1024.0 * 1024.0)), "3Mi");
+    assert_eq!(fmt_mem(Some(2.5 * 1024.0 * 1024.0 * 1024.0)), "2.5Gi");
+    assert_eq!(fmt_mem(None), "-");
+    assert_eq!(fmt_mem(Some(f64::NAN)), "-");
+    assert_eq!(fmt_age(Some(45_000), false), "45s");
+    assert_eq!(fmt_age(Some(90_000), false), "1m");
+    assert_eq!(fmt_age(Some(7_200_000), true), "STALE 2h");
+    assert_eq!(fmt_age(None, false), "-");
+    assert_eq!(fmt_age(None, true), "STALE -");
+    assert_eq!(fmt_num(Some(0.0)), "0");
+    assert_eq!(fmt_num(None), "-");
 }
