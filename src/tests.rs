@@ -976,7 +976,11 @@ fn validate_with_a_missing_sibling_names_the_relative_path_as_given() {
     std::fs::write(dir.join("main.k"), sibling_manifest()).unwrap();
     let rel = format!("{rel_dir}/main.k");
     let cli = Cli::try_parse_from(["ctl", "validate", "-f", &rel]).unwrap();
-    let err = run_offline(&cli, &mut |path: &str| std::fs::read_to_string(path));
+    let err = run_offline(
+        &cli,
+        &mut |path: &str| std::fs::read_to_string(path),
+        &mut |_, _| Ok(()),
+    );
     std::fs::remove_dir_all(&dir).ok();
     let msg = err.unwrap_err().to_string();
     assert!(msg.contains("helper"), "error names the package: {msg}");
@@ -994,7 +998,11 @@ fn validate_with_a_missing_sibling_package_fails_with_a_located_error() {
     let main = dir.join("main.k");
     std::fs::write(&main, sibling_manifest()).unwrap();
     let cli = Cli::try_parse_from(["ctl", "validate", "-f", main.to_str().unwrap()]).unwrap();
-    let err = run_offline(&cli, &mut |path: &str| std::fs::read_to_string(path));
+    let err = run_offline(
+        &cli,
+        &mut |path: &str| std::fs::read_to_string(path),
+        &mut |_, _| Ok(()),
+    );
     std::fs::remove_dir_all(&dir).ok();
     let msg = err.unwrap_err().to_string();
     assert!(msg.contains("helper"), "error names the package: {msg}");
@@ -2625,7 +2633,7 @@ fn offline(args: &str, manifest: &str) -> Result<String, Error> {
     let cli = Cli::try_parse_from(std::iter::once("ctl").chain(args.split_whitespace()))
         .map_err(|e| Error::Manifest(e.to_string()))?;
     assert!(is_offline(&cli));
-    run_offline(&cli, &mut |_| Ok(manifest.to_string()))
+    run_offline(&cli, &mut |_| Ok(manifest.to_string()), &mut |_, _| Ok(()))
 }
 
 #[test]
@@ -2638,7 +2646,81 @@ fn validate_and_render_never_use_a_client() {
     }
     let get = Cli::try_parse_from(["ctl", "get", "pod"]).unwrap();
     assert!(!is_offline(&get));
-    assert!(run_offline(&get, &mut |_| Ok(String::new())).is_err());
+    assert!(run_offline(&get, &mut |_| Ok(String::new()), &mut |_, _| Ok(())).is_err());
+}
+
+#[test]
+fn config_view_and_use_context_run_offline() {
+    const CFG: &str = "# keep this comment\ncurrent-context = \"lab\"\n\n[contexts.lab]\nserver = \"127.0.0.1:1=n1\"\nidentity = \"lab-id\"\n\n[contexts.prod]\nserver = \"127.0.0.1:3=n3\"\n";
+    // view: path, current context marked, no client involved.
+    let cli = Cli::try_parse_from(["ctl", "--config", "/x/config.toml", "config", "view"]).unwrap();
+    assert!(is_offline(&cli));
+    let out = run_offline(&cli, &mut |_| Ok(CFG.to_string()), &mut |_, _| {
+        panic!("view must not write")
+    })
+    .unwrap();
+    assert!(out.contains("config file: /x/config.toml\n"), "{out}");
+    assert!(out.contains("* lab\n"), "{out}");
+
+    // use-context: only the current-context line changes.
+    let cli = Cli::try_parse_from([
+        "ctl",
+        "--config",
+        "/x/config.toml",
+        "config",
+        "use-context",
+        "prod",
+    ])
+    .unwrap();
+    let mut written = String::new();
+    let out = run_offline(
+        &cli,
+        &mut |_| Ok(CFG.to_string()),
+        &mut |path: &str, text: &str| {
+            assert_eq!(path, "/x/config.toml");
+            written = text.to_string();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(out.contains("current-context set to \"prod\""), "{out}");
+    assert_eq!(written, CFG.replace("\"lab\"", "\"prod\""));
+
+    // Unknown context: error naming the known ones, writer never called, so the
+    // file is unchanged.
+    let cli = Cli::try_parse_from([
+        "ctl",
+        "--config",
+        "/x/config.toml",
+        "config",
+        "use-context",
+        "staging",
+    ])
+    .unwrap();
+    let err = run_offline(&cli, &mut |_| Ok(CFG.to_string()), &mut |_, _| {
+        panic!("unknown context must not write")
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("staging") && err.contains("lab, prod"),
+        "{err}"
+    );
+
+    // No config file: use-context fails naming that no contexts are defined;
+    // view still prints the path.
+    let not_found =
+        &mut |_: &str| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+    let err = run_offline(&cli, not_found, &mut |_, _| panic!("must not write"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("/x/config.toml") && err.contains("no contexts"),
+        "{err}"
+    );
+    let cli = Cli::try_parse_from(["ctl", "--config", "/x/config.toml", "config", "view"]).unwrap();
+    let out = run_offline(&cli, not_found, &mut |_, _| Ok(())).unwrap();
+    assert!(out.contains("(no config file)"), "{out}");
 }
 
 #[test]

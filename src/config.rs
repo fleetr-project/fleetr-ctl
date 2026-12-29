@@ -180,6 +180,20 @@ impl Settings {
     }
 }
 
+fn parse_file(text: &str) -> Result<File, ConfigError> {
+    toml::from_str(text).map_err(|e| {
+        // Not `e.to_string()`: that quotes the offending source line, which could
+        // echo a value someone mistakenly put in the file.
+        let line = e
+            .span()
+            .map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1);
+        ConfigError::Malformed(match line {
+            Some(l) => format!("line {l}: {}", e.message()),
+            None => e.message().to_string(),
+        })
+    })
+}
+
 /// Combine flags, environment and config text into the effective settings.
 /// `config` is `None` when there is no config file.
 pub fn resolve(
@@ -188,17 +202,7 @@ pub fn resolve(
     config: Option<&str>,
 ) -> Result<Settings, ConfigError> {
     let file: File = match config {
-        Some(text) => toml::from_str(text).map_err(|e| {
-            // Not `e.to_string()`: that quotes the offending source line, which could
-            // echo a value someone mistakenly put in the file.
-            let line = e
-                .span()
-                .map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1);
-            ConfigError::Malformed(match line {
-                Some(l) => format!("line {l}: {}", e.message()),
-                None => e.message().to_string(),
-            })
-        })?,
+        Some(text) => parse_file(text)?,
         None => File::default(),
     };
 
@@ -268,9 +272,131 @@ pub fn resolve(
     })
 }
 
-// shortcut: no `ctl config view` / `use-context` subcommands; editing the TOML file
-// with a TOML writer would drop the user's comments. Revisit with a comment-preserving
-// editor (e.g. toml_edit) once contexts are in daily use.
+/// Render `ctl config view`: the file path, the current context (marked `*` in the
+/// list) and each context's known fields. Only known fields are printed, so nothing
+/// else in the file can leak into the output. `text` is `None` when no file exists.
+pub fn view(path: &str, text: Option<&str>) -> Result<String, ConfigError> {
+    let mut out = format!("config file: {path}\n");
+    let Some(text) = text else {
+        out += "(no config file)\ncurrent-context: (none)\ncontexts: (none)\n";
+        return Ok(out);
+    };
+    let file = parse_file(text)?;
+    let current = non_empty(file.current_context.as_deref());
+    out += &format!("current-context: {}\n", current.unwrap_or("(none)"));
+    if file.contexts.is_empty() {
+        out += "contexts: (none)\n";
+        return Ok(out);
+    }
+    out += "contexts:\n";
+    for (name, ctx) in &file.contexts {
+        let mark = if Some(name.as_str()) == current {
+            "*"
+        } else {
+            " "
+        };
+        out += &format!("{mark} {name}\n");
+        let server = match &ctx.server {
+            Some(OneOrMany::One(s)) => s.clone(),
+            Some(OneOrMany::Many(v)) => v.join(", "),
+            None => "-".into(),
+        };
+        out += &format!("    server: {server}\n");
+        out += &format!("    creds: {}\n", ctx.creds.as_deref().unwrap_or("-"));
+        out += &format!("    identity: {}\n", ctx.identity.as_deref().unwrap_or("-"));
+    }
+    Ok(out)
+}
+
+/// The new config text for `ctl config use-context <name>`: only the top-level
+/// `current-context` line is rewritten (inserted at the top when absent); the rest
+/// of the file, comments included, is preserved byte-for-byte. The caller writes the
+/// result back; on error nothing is returned, so the file stays unchanged.
+pub fn use_context(text: &str, name: &str) -> Result<String, ConfigError> {
+    let file = parse_file(text)?;
+    if !file.contexts.contains_key(name) {
+        return Err(ConfigError::UnknownContext {
+            name: name.to_string(),
+            available: file.contexts.keys().cloned().collect(),
+        });
+    }
+    let assignment = format!("current-context = \"{}\"", escape_basic_string(name));
+    let mut out = String::with_capacity(text.len() + assignment.len() + 1);
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (line, next) = match rest.find('\n') {
+            Some(i) => (&rest[..=i], &rest[i + 1..]),
+            None => (rest, ""),
+        };
+        let body = line.trim_end_matches(['\n', '\r']);
+        let ending = &line[body.len()..];
+        if body.trim_start().starts_with('[') {
+            break; // table header: a top-level key can no longer follow
+        }
+        if is_current_context_line(body) {
+            out += &assignment;
+            if let Some(comment) = trailing_comment(body) {
+                out += " ";
+                out += comment;
+            }
+            out += ending;
+            out += next;
+            return Ok(out);
+        }
+        out += line;
+        rest = next;
+    }
+    // No top-level `current-context` line: insert one at the top.
+    Ok(format!("{assignment}\n{text}"))
+}
+
+/// True for a top-level `current-context = ...` line (bare or quoted key), not a
+/// comment and not a longer key that merely starts with the same text.
+fn is_current_context_line(body: &str) -> bool {
+    let s = body.trim_start();
+    let s = match s
+        .strip_prefix("current-context")
+        .or_else(|| s.strip_prefix("\"current-context\""))
+        .or_else(|| s.strip_prefix("'current-context'"))
+    {
+        Some(rest) => rest.trim_start(),
+        None => return false,
+    };
+    s.starts_with('=')
+}
+
+/// The `# ...` comment after the value on an assignment line, if any. A `#` inside
+/// the quoted value does not count.
+fn trailing_comment(body: &str) -> Option<&str> {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, c) in body.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '#' if !in_string => return Some(body[i..].trim_end()),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn escape_basic_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out += "\\\"",
+            '\\' => out += "\\\\",
+            '\n' => out += "\\n",
+            '\r' => out += "\\r",
+            '\t' => out += "\\t",
+            c if (c as u32) < 0x20 => out += &format!("\\u{:04X}", c as u32),
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 #[cfg(test)]
 mod tests {
@@ -529,5 +655,76 @@ creds = "prod-creds"
             Some(("/h/.config/fleetr/config.toml".into(), false))
         );
         assert_eq!(config_path(None, &env(&[])), None);
+    }
+
+    #[test]
+    fn use_context_preserves_comments_and_other_keys_byte_for_byte() {
+        let text = "# my fleetr config\ncurrent-context = \"lab\" # the lab cluster\n\n[contexts.lab]\nserver = \"127.0.0.1:1=n1\" # keep me\n\n[contexts.prod]\nserver = \"127.0.0.1:3=n3\"\nidentity = \"prod-id\"\n";
+        let out = use_context(text, "prod").unwrap();
+        let expected = "# my fleetr config\ncurrent-context = \"prod\" # the lab cluster\n\n[contexts.lab]\nserver = \"127.0.0.1:1=n1\" # keep me\n\n[contexts.prod]\nserver = \"127.0.0.1:3=n3\"\nidentity = \"prod-id\"\n";
+        assert_eq!(out, expected);
+        // And the result really resolves to the new context.
+        let s = resolve(&Flags::default(), &env(&[]), Some(&out)).unwrap();
+        assert_eq!(s.context.as_deref(), Some("prod"));
+        assert_eq!(s.identity, "prod-id");
+    }
+
+    #[test]
+    fn use_context_inserts_current_context_at_the_top_when_absent() {
+        let text = "# only contexts so far\n[contexts.lab]\nserver = \"127.0.0.1:1=n1\"\n";
+        let out = use_context(text, "lab").unwrap();
+        assert_eq!(out, format!("current-context = \"lab\"\n{text}"));
+        // A commented-out or in-table line is not the top-level key.
+        let text = "# current-context = \"prod\"\n[contexts.lab]\n";
+        let out = use_context(text, "lab").unwrap();
+        assert_eq!(out, format!("current-context = \"lab\"\n{text}"));
+    }
+
+    #[test]
+    fn use_context_unknown_name_errors_and_names_the_known_contexts() {
+        let err = use_context(CFG, "staging").unwrap_err();
+        assert_eq!(
+            err,
+            ConfigError::UnknownContext {
+                name: "staging".into(),
+                available: vec!["lab".into(), "prod".into()]
+            }
+        );
+        // A malformed file is an error too, never rewritten.
+        assert!(matches!(
+            use_context("[contexts.lab]\ntoken = \"x\"\n", "lab"),
+            Err(ConfigError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn view_marks_the_current_context_and_prints_only_known_fields() {
+        let out = view("/home/u/.config/fleetr/config.toml", Some(CFG)).unwrap();
+        assert!(
+            out.contains("config file: /home/u/.config/fleetr/config.toml\n"),
+            "{out}"
+        );
+        assert!(out.contains("current-context: lab\n"), "{out}");
+        assert!(out.contains("* lab\n"), "current context is marked: {out}");
+        assert!(out.contains("  prod\n"), "other contexts unmarked: {out}");
+        assert!(
+            out.contains("server: 127.0.0.1:1=n1, 127.0.0.1:2=n2\n"),
+            "{out}"
+        );
+        assert!(out.contains("identity: lab-id\n"), "{out}");
+        assert!(
+            out.contains("identity: -\n"),
+            "unset identity shown as -: {out}"
+        );
+    }
+
+    #[test]
+    fn view_without_a_file_or_contexts_says_so() {
+        let out = view("/x/config.toml", None).unwrap();
+        assert!(out.contains("config file: /x/config.toml\n"), "{out}");
+        assert!(out.contains("(no config file)"), "{out}");
+        let out = view("/x/config.toml", Some("# empty\n")).unwrap();
+        assert!(out.contains("current-context: (none)\n"), "{out}");
+        assert!(out.contains("contexts: (none)\n"), "{out}");
     }
 }
