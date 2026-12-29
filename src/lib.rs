@@ -229,6 +229,28 @@ pub enum Command {
         #[arg(long)]
         follow: bool,
     },
+    /// Inspect or switch the connection contexts in the config file. Runs offline:
+    /// no server or credentials are needed. The file is `--config`, else
+    /// `FLEETR_CONFIG`, else `$XDG_CONFIG_HOME/fleetr/config.toml` (the caller
+    /// resolves the path into `--config`; see [`config::config_path`]).
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+}
+
+/// What `config` does.
+#[derive(clap::Subcommand, Debug)]
+pub enum ConfigCommand {
+    /// Print the config file path, the current context and each context's
+    /// server/creds/identity (known fields only, never secrets).
+    View,
+    /// Set `current-context` in the config file, preserving the rest of the file
+    /// (comments included) byte-for-byte.
+    UseContext {
+        /// The context to switch to; must be defined in the file.
+        name: String,
+    },
 }
 
 /// What `top` lists.
@@ -246,6 +268,8 @@ pub enum Error {
     Api(ApiError),
     /// The manifest (or a file read) is unusable.
     Manifest(String),
+    /// The config file is unusable; the message already carries its `config:` prefix.
+    Config(String),
     /// A write failed after earlier objects of the same `apply` were written.
     Partial {
         /// The result lines of the objects already written.
@@ -264,6 +288,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Manifest(m) => write!(f, "manifest: {m}"),
+            Error::Config(m) => write!(f, "{m}"),
             Error::Partial { written, cause } => write!(f, "{written}{cause}"),
             Error::Api(e) => match e {
                 ApiError::NotFound => write!(f, "not found"),
@@ -472,10 +497,20 @@ pub fn run(
         )
     };
     if is_offline(&cli) {
-        return run_offline(&cli, read_file);
+        // `run` has no file writer, so `config use-context` through here can view
+        // but not switch; the binary calls `run_offline` with a real writer.
+        return run_offline(&cli, read_file, &mut |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "writing the config file is not available through `run`; \
+                 call `run_offline` with a writer",
+            ))
+        });
     }
     match cli.command {
-        Command::Validate { .. } | Command::Render { .. } => unreachable!("handled offline"),
+        Command::Validate { .. } | Command::Render { .. } | Command::Config { .. } => {
+            unreachable!("handled offline")
+        }
         Command::Apply {
             ref file,
             ref define,
@@ -894,15 +929,21 @@ fn load_manifest_nonempty(
 pub fn is_offline(cli: &Cli) -> bool {
     matches!(
         cli.command,
-        Command::Validate { .. } | Command::Render { .. }
+        Command::Validate { .. } | Command::Render { .. } | Command::Config { .. }
     )
 }
 
-/// Run `validate` or `render`. Takes no [`Client`], so it cannot touch the network.
-/// Any other command is an error.
+/// Run `validate`, `render` or `config`. Takes no [`Client`], so it cannot touch the
+/// network. `write_file` is only called by `config use-context`, with the config
+/// path and its new full text. Any other command is an error.
+///
+/// For `config`, the caller resolves the config file path (see
+/// [`config::config_path`]) into `cli.config` first; without one the command fails
+/// asking for `--config`.
 pub fn run_offline(
     cli: &Cli,
     read_file: &mut dyn FnMut(&str) -> std::io::Result<String>,
+    write_file: &mut dyn FnMut(&str, &str) -> std::io::Result<()>,
 ) -> Result<String, Error> {
     match &cli.command {
         Command::Validate { file, define } => {
@@ -923,9 +964,50 @@ pub fn run_offline(
                 .collect();
             Ok(pretty(&Value::Array(rendered)))
         }
+        Command::Config { action } => run_config(cli, action, read_file, write_file),
         _ => Err(Error::Manifest(
             "this command needs a server connection".into(),
         )),
+    }
+}
+
+/// Run `config view` / `config use-context` against `cli.config`.
+fn run_config(
+    cli: &Cli,
+    action: &ConfigCommand,
+    read_file: &mut dyn FnMut(&str) -> std::io::Result<String>,
+    write_file: &mut dyn FnMut(&str, &str) -> std::io::Result<()>,
+) -> Result<String, Error> {
+    let path = cli.config.as_deref().ok_or_else(|| {
+        Error::Config(
+            "config: no config file path known; pass --config PATH \
+             (or set FLEETR_CONFIG / HOME so the default path can be derived)"
+                .into(),
+        )
+    })?;
+    let text = match read_file(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(Error::Config(format!("config {path}: {e}"))),
+    };
+    match action {
+        ConfigCommand::View => {
+            config::view(path, text.as_deref()).map_err(|e| Error::Config(e.to_string()))
+        }
+        ConfigCommand::UseContext { name } => {
+            let Some(text) = text else {
+                return Err(Error::Config(format!(
+                    "config: no config file at {path}; no contexts are defined, \
+                     cannot switch to `{name}`"
+                )));
+            };
+            // On error nothing is written, so the file stays unchanged.
+            let new_text =
+                config::use_context(&text, name).map_err(|e| Error::Config(e.to_string()))?;
+            write_file(path, &new_text)
+                .map_err(|e| Error::Config(format!("config {path}: {e}")))?;
+            Ok(format!("current-context set to \"{name}\" in {path}\n"))
+        }
     }
 }
 
