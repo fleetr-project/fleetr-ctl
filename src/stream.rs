@@ -437,33 +437,61 @@ fn new_log_output<'a>(seen: &str, current: &'a str) -> Option<&'a str> {
     if seen.is_empty() || current.is_empty() {
         return None;
     }
-    // Anchor on the first line of `current` (capped, for one very long line) and try its
-    // occurrences in the first half of `seen`, earliest first: an occurrence at `pos`
-    // aligns when the rest of `seen` is a prefix of `current`, which is exactly the
-    // overlap being at least half of `seen`.
-    // shortcut: repeated identical lines can make this scan quadratic in pathological
-    // output; replace with a KMP alignment if a real workload ever shows that.
+    // An alignment at `pos` in the first half of `seen` means the suffix `seen[pos..]`
+    // is a prefix of `current`: the overlap is at least half of `seen`, and the
+    // earliest such `pos` is the longest such overlap. It must also cover the anchor,
+    // the first line of `current` (capped, for one very long line), which an overlap
+    // shorter than the anchor cannot contain. A KMP scan of `seen` against the prefix
+    // of `current` finds that longest overlap in linear time even when the output
+    // repeats identical lines; its prefix-function chain then enumerates every
+    // shorter overlap, longest first, so the first candidate meeting the half and
+    // anchor bounds on a char boundary is exactly the earliest alignment.
     let mut anchor_end = current.find('\n').map_or(current.len(), |i| i + 1).min(128);
     while !current.is_char_boundary(anchor_end) {
         anchor_end -= 1;
     }
-    let anchor = &current[..anchor_end];
-    let mut from = 0;
-    while from <= seen.len() / 2 {
-        let pos = from + seen[from..].find(anchor)?;
-        if pos > seen.len() / 2 {
-            return None;
+    // An overlap cannot exceed either snapshot, so only this much of `current` can
+    // ever be the pattern.
+    let pattern = &current.as_bytes()[..seen.len().min(current.len())];
+    // Prefix function: `pi[i]` is the longest proper prefix of `pattern[..=i]` that
+    // is also a suffix of it.
+    let mut pi = vec![0usize; pattern.len()];
+    let mut matched = 0usize;
+    for i in 1..pattern.len() {
+        while matched > 0 && pattern[matched] != pattern[i] {
+            matched = pi[matched - 1];
         }
-        let overlap = seen.len() - pos;
-        if overlap <= current.len() && current.starts_with(&seen[pos..]) {
-            return Some(&current[overlap..]);
+        if pattern[matched] == pattern[i] {
+            matched += 1;
         }
-        from = pos + 1;
-        while from < seen.len() && !seen.is_char_boundary(from) {
-            from += 1;
+        pi[i] = matched;
+    }
+    // Scan `seen`: `matched` is the longest prefix of `pattern` ending at the byte
+    // just read. A full match that does not end at the last byte falls back along
+    // `pi` so the scan can continue; one ending there is kept as the candidate.
+    matched = 0;
+    for (i, &byte) in seen.as_bytes().iter().enumerate() {
+        while matched > 0 && pattern[matched] != byte {
+            matched = pi[matched - 1];
+        }
+        if pattern[matched] == byte {
+            matched += 1;
+        }
+        if matched == pattern.len() && i + 1 < seen.len() {
+            matched = pi[matched - 1];
         }
     }
-    None
+    let min_overlap = anchor_end.max(seen.len() - seen.len() / 2);
+    let mut overlap = matched;
+    loop {
+        if overlap < min_overlap {
+            return None;
+        }
+        if current.is_char_boundary(overlap) {
+            return Some(&current[overlap..]);
+        }
+        overlap = pi[overlap - 1];
+    }
 }
 
 /// Renders followed log output: raw text as it arrives, or one JSON object per line
@@ -553,4 +581,109 @@ impl<'a> LogOutput<'a> {
 
 fn jsonl(v: &Value) -> String {
     v.to_string() + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::new_log_output;
+
+    /// The pre-KMP alignment, kept as the semantic reference: anchor on the first
+    /// line of `current` and retry `starts_with` at every occurrence in `seen`.
+    fn reference<'a>(seen: &str, current: &'a str) -> Option<&'a str> {
+        if let Some(new) = current.strip_prefix(seen) {
+            return Some(new);
+        }
+        let (seen, current) = match (seen.find('\n'), current.find('\n')) {
+            (Some(a), Some(b)) if seen[..=a] == current[..=b] => {
+                (&seen[a + 1..], &current[b + 1..])
+            }
+            (_, Some(b))
+                if current[..=b].starts_with("[fleetr: ")
+                    && current[..=b].ends_with("]\n")
+                    && !seen.contains(&current[..=b]) =>
+            {
+                (seen, &current[b + 1..])
+            }
+            _ => (seen, current),
+        };
+        if seen.is_empty() || current.is_empty() {
+            return None;
+        }
+        let mut anchor_end = current.find('\n').map_or(current.len(), |i| i + 1).min(128);
+        while !current.is_char_boundary(anchor_end) {
+            anchor_end -= 1;
+        }
+        let anchor = &current[..anchor_end];
+        let mut from = 0;
+        while from <= seen.len() / 2 {
+            let pos = from + seen[from..].find(anchor)?;
+            if pos > seen.len() / 2 {
+                return None;
+            }
+            let overlap = seen.len() - pos;
+            if overlap <= current.len() && current.starts_with(&seen[pos..]) {
+                return Some(&current[overlap..]);
+            }
+            from = pos + 1;
+            while from < seen.len() && !seen.is_char_boundary(from) {
+                from += 1;
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn overlap_alignment_matches_the_reference_scan_on_small_inputs() {
+        // Every pairing of short snapshots built from repeated, multi-byte and
+        // marker-shaped fragments must align exactly as the reference scan did,
+        // including which alignment wins and where no alignment is confident.
+        let fragments = ["a\n", "b\n", "aa", "\u{e9}\n", "[fleetr: x]\n", ""];
+        let mut snapshots = vec![String::new()];
+        for _ in 0..3 {
+            let grown: Vec<String> = snapshots
+                .iter()
+                .flat_map(|s| fragments.iter().map(move |f| format!("{s}{f}")))
+                .collect();
+            snapshots.extend(grown);
+        }
+        snapshots.sort();
+        snapshots.dedup();
+        for seen in &snapshots {
+            for current in &snapshots {
+                assert_eq!(
+                    new_log_output(seen, current),
+                    reference(seen, current),
+                    "seen={seen:?} current={current:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_identical_lines_align_on_the_earliest_valid_overlap() {
+        // The whole of `seen` does not prefix `current` (the tenth line differs),
+        // so the earliest valid alignment drops one repeated line; a later one
+        // would repeat a line already shown.
+        let seen = "x\n".repeat(10);
+        let current = format!("{}new\n", "x\n".repeat(9));
+        assert_eq!(new_log_output(&seen, &current), Some("new\n"));
+    }
+
+    #[test]
+    fn a_large_repeated_line_snapshot_aligns_in_the_normal_test_run() {
+        // 20k identical lines: retrying `starts_with` at every anchor occurrence
+        // would compare most of the snapshot thousands of times over.
+        let seen = "tick\n".repeat(20_000);
+        let current = format!("{}done\n", "tick\n".repeat(19_999));
+        assert_eq!(new_log_output(&seen, &current), Some("done\n"));
+    }
+
+    #[test]
+    fn an_overlap_shorter_than_half_of_seen_or_the_anchor_does_not_align() {
+        // Only the last line overlaps, well under half of `seen`.
+        assert_eq!(new_log_output("a\nb\nc\nd\n", "d\ne\n"), None);
+        // The suffix of `seen` prefixes `current` for 6 of 8 bytes, but the
+        // anchor (the whole first line) never occurs in `seen`.
+        assert_eq!(new_log_output("zz012345", "0123456789\nnew\n"), None);
+    }
 }
