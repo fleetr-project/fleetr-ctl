@@ -1145,21 +1145,18 @@ struct Change {
     new: Option<Value>,
 }
 
-/// Field-level diff, paths dotted and sorted (objects are walked key by key; arrays and
-/// scalars are compared whole).
-// shortcut: a map key that itself contains '.' makes the path ambiguous; switch to
-// JSON-pointer escaping if such keys (e.g. label keys) turn up in diffs.
+/// Field-level diff (objects are walked key by key; arrays and scalars are compared
+/// whole). Paths are JSON Pointers (RFC 6901): segments joined with `/`, `~` escaped
+/// as `~0` and `/` as `~1`, so a map key that itself contains `.` or `/` (label keys
+/// such as `app.kubernetes.io/name`) stays unambiguous.
 fn diff(path: &str, old: Option<&Value>, new: Option<&Value>, out: &mut Vec<Change>) {
     match (old, new) {
         (Some(Value::Object(a)), Some(Value::Object(b))) => {
             let keys: std::collections::BTreeSet<_> = a.keys().chain(b.keys()).collect();
             for k in keys {
-                let p = if path.is_empty() {
-                    k.to_string()
-                } else {
-                    format!("{path}.{k}")
-                };
-                diff(&p, a.get(k), b.get(k), out);
+                // `~` first: escaping `/` first would double-escape its `~1`.
+                let segment = k.replace('~', "~0").replace('/', "~1");
+                diff(&format!("{path}/{segment}"), a.get(k), b.get(k), out);
             }
         }
         (a, b) if a == b => {}

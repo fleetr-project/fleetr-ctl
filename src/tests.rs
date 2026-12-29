@@ -1338,12 +1338,12 @@ fn dry_run_shows_the_exact_diff_and_leaves_the_object_untouched() {
     let out = ok(&mut c, "apply -f m --dry-run", &changed);
     let lines: Vec<_> = out.lines().collect();
     assert_eq!(lines[0], "deployment/web would be updated", "{out}");
-    assert!(lines.contains(&"  spec.replicas: 2 -> 5"), "{out}");
-    assert!(out.contains("metadata.labels.tier"), "{out}");
+    assert!(lines.contains(&"  /spec/replicas: 2 -> 5"), "{out}");
+    assert!(out.contains("/metadata/labels/tier"), "{out}");
     assert!(
         lines
             .iter()
-            .any(|l| l.contains("spec.template.spec.containers")),
+            .any(|l| l.contains("/spec/template/spec/containers")),
         "{out}"
     );
     // Paths are sorted and server-owned fields never show up.
@@ -1538,7 +1538,7 @@ fn dry_run_json_shape_is_pinned() {
         v,
         json!([
             {"kind": "deployment", "name": "web", "action": "update",
-             "changes": [{"path": "spec.replicas", "old": 2, "new": 5}]},
+             "changes": [{"path": "/spec/replicas", "old": 2, "new": 5}]},
             {"kind": "deployment", "name": "api", "action": "create", "changes": []},
         ])
     );
@@ -1554,7 +1554,7 @@ fn dry_run_works_for_kcl_manifests_with_defines_and_rejects_defines_on_json() {
         Some("deployment/api would be updated"),
         "{out}"
     );
-    assert!(out.contains("  spec.replicas: 1 -> 3"), "{out}");
+    assert!(out.contains("  /spec/replicas: 1 -> 3"), "{out}");
     assert!(out.contains("deployment/db unchanged"), "{out}");
     let err = ctl(&mut c, "apply -f m --dry-run -D a=b", DEPLOY).unwrap_err();
     assert!(matches!(err, Error::Manifest(_)));
@@ -1569,7 +1569,7 @@ fn dry_run_sees_an_object_named_twice_like_apply_does() {
     );
     let out = ok(&mut c, "apply -f m --dry-run", &twice);
     assert!(
-        out.starts_with("deployment/web would be created\ndeployment/web would be updated\n  spec.replicas: 2 -> 4"),
+        out.starts_with("deployment/web would be created\ndeployment/web would be updated\n  /spec/replicas: 2 -> 4"),
         "{out}"
     );
     assert_eq!(c.api.current_revision(), 0);
@@ -1607,19 +1607,46 @@ fn dry_run_pins_added_and_removed_field_rendering() {
     );
     assert_eq!(
         ok(&mut c, "apply -f m --dry-run", &labelled),
-        "deployment/web would be updated\n  metadata.labels.tier: (added) \"front\"\n"
+        "deployment/web would be updated\n  /metadata/labels/tier: (added) \"front\"\n"
     );
     ok(&mut c, "apply -f m", &labelled);
     assert_eq!(
         ok(&mut c, "apply -f m --dry-run", DEPLOY),
-        "deployment/web would be updated\n  metadata.labels.tier: \"front\" (removed)\n"
+        "deployment/web would be updated\n  /metadata/labels/tier: \"front\" (removed)\n"
     );
     let v: Value =
         serde_json::from_str(&ok(&mut c, "-o json apply -f m --dry-run", DEPLOY)).unwrap();
     assert_eq!(
         v[0]["changes"],
-        json!([{"path": "metadata.labels.tier", "old": "front", "new": null}])
+        json!([{"path": "/metadata/labels/tier", "old": "front", "new": null}])
     );
+}
+
+#[test]
+fn diff_paths_are_json_pointers_so_dotted_keys_stay_unambiguous() {
+    let paths = |old: Value, new: Value| {
+        let mut changes = Vec::new();
+        diff("", Some(&old), Some(&new), &mut changes);
+        changes.into_iter().map(|c| c.path).collect::<Vec<_>>()
+    };
+    // Nested keys join with `/`.
+    assert_eq!(
+        paths(json!({"a": {"b": 1}}), json!({"a": {"b": 2}})),
+        ["/a/b"]
+    );
+    // A single key literally named `a.b` is a different path from `a` then `b`.
+    assert_eq!(paths(json!({"a.b": 1}), json!({"a.b": 2})), ["/a.b"]);
+    // `/` escapes as `~1` and a literal `~` as `~0` (label keys contain both).
+    assert_eq!(
+        paths(
+            json!({"app.kubernetes.io/name": "web", "a~b": 1}),
+            json!({"app.kubernetes.io/name": "api", "a~b": 2}),
+        ),
+        ["/app.kubernetes.io~1name", "/a~0b"]
+    );
+    // The escaped path resolves back to the changed value.
+    let new = json!({"app.kubernetes.io/name": "api"});
+    assert_eq!(new.pointer("/app.kubernetes.io~1name"), Some(&json!("api")));
 }
 
 // ---- streaming: get -w and audit --follow ----
