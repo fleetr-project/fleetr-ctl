@@ -311,7 +311,10 @@ pub fn view(path: &str, text: Option<&str>) -> Result<String, ConfigError> {
 /// The new config text for `ctl config use-context <name>`: only the top-level
 /// `current-context` line is rewritten (inserted at the top when absent); the rest
 /// of the file, comments included, is preserved byte-for-byte. The caller writes the
-/// result back; on error nothing is returned, so the file stays unchanged.
+/// result back; on error nothing is returned, so the file stays unchanged. The
+/// edited text is re-parsed before it is returned: a line edit cannot see every
+/// TOML shape (a multiline string value spans lines), so anything that does not
+/// parse back to the requested context is an error instead of a corrupt file.
 pub fn use_context(text: &str, name: &str) -> Result<String, ConfigError> {
     let file = parse_file(text)?;
     if !file.contexts.contains_key(name) {
@@ -320,10 +323,21 @@ pub fn use_context(text: &str, name: &str) -> Result<String, ConfigError> {
             available: file.contexts.keys().cloned().collect(),
         });
     }
+    // A leading byte-order mark is kept at the very start of the file and hidden
+    // from the line scan, which would otherwise miss a first-line assignment and
+    // insert a duplicate key after it.
+    let (bom, text) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", text),
+    };
     let assignment = format!("current-context = \"{}\"", escape_basic_string(name));
     let mut out = String::with_capacity(text.len() + assignment.len() + 1);
+    out += bom;
     let mut rest = text;
-    while !rest.is_empty() {
+    let edited = loop {
+        if rest.is_empty() {
+            break None;
+        }
         let (line, next) = match rest.find('\n') {
             Some(i) => (&rest[..=i], &rest[i + 1..]),
             None => (rest, ""),
@@ -331,7 +345,7 @@ pub fn use_context(text: &str, name: &str) -> Result<String, ConfigError> {
         let body = line.trim_end_matches(['\n', '\r']);
         let ending = &line[body.len()..];
         if body.trim_start().starts_with('[') {
-            break; // table header: a top-level key can no longer follow
+            break None; // table header: a top-level key can no longer follow
         }
         if is_current_context_line(body) {
             out += &assignment;
@@ -341,13 +355,19 @@ pub fn use_context(text: &str, name: &str) -> Result<String, ConfigError> {
             }
             out += ending;
             out += next;
-            return Ok(out);
+            break Some(out);
         }
         out += line;
         rest = next;
+    };
+    // No top-level `current-context` line: insert one at the top (after the BOM).
+    let out = edited.unwrap_or_else(|| format!("{bom}{assignment}\n{text}"));
+    match parse_file(&out) {
+        Ok(check) if check.current_context.as_deref() == Some(name) => Ok(out),
+        _ => Err(ConfigError::Malformed(
+            "could not edit the current-context line safely; edit the file by hand".into(),
+        )),
     }
-    // No top-level `current-context` line: insert one at the top.
-    Ok(format!("{assignment}\n{text}"))
 }
 
 /// True for a top-level `current-context = ...` line (bare or quoted key), not a
@@ -695,6 +715,39 @@ creds = "prod-creds"
             use_context("[contexts.lab]\ntoken = \"x\"\n", "lab"),
             Err(ConfigError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn use_context_handles_a_bom_without_duplicating_the_key() {
+        // The BOM hides the first line from a naive scan; inserting a second
+        // `current-context` after it would corrupt the file.
+        let text = "\u{feff}current-context = \"lab\"\n[contexts.lab]\n[contexts.prod]\n";
+        let out = use_context(text, "prod").unwrap();
+        assert_eq!(
+            out,
+            "\u{feff}current-context = \"prod\"\n[contexts.lab]\n[contexts.prod]\n"
+        );
+        let s = resolve(&Flags::default(), &env(&[]), Some(&out)).unwrap();
+        assert_eq!(s.context.as_deref(), Some("prod"));
+        // Absent key: the inserted line goes after the BOM, not before it.
+        let text = "\u{feff}[contexts.lab]\n";
+        let out = use_context(text, "lab").unwrap();
+        assert_eq!(out, "\u{feff}current-context = \"lab\"\n[contexts.lab]\n");
+        let s = resolve(&Flags::default(), &env(&[]), Some(&out)).unwrap();
+        assert_eq!(s.context.as_deref(), Some("lab"));
+    }
+
+    #[test]
+    fn use_context_multiline_string_value_errors_instead_of_corrupting() {
+        // Rewriting only the first line would leave a dangling `lab"""` line.
+        // The re-parse guard must turn that into an error, never `Ok` with
+        // malformed output the caller would write over the file.
+        let text = "current-context = \"\"\"\nlab\"\"\"\n[contexts.lab]\n[contexts.prod]\n";
+        let err = use_context(text, "prod").unwrap_err();
+        assert!(
+            err.to_string().contains("safely"),
+            "error says the edit is unsafe: {err}"
+        );
     }
 
     #[test]
