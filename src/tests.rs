@@ -1037,6 +1037,33 @@ fn sibling_import_without_import_fleetr_gets_an_actionable_hint() {
 }
 
 #[test]
+fn relative_sibling_import_without_import_fleetr_gets_hint_without_virtual_name() {
+    // A relative sibling import (`.helper`) names the virtual package
+    // itself in the evaluator's error; relabelling must not let the
+    // internal `fleetr-virtual-manifest` name reach the user, while the
+    // sibling-import hint and the original error meaning are kept.
+    let dir = manifest_dir("sibling-relative-unimported");
+    std::fs::create_dir_all(dir.join("helper")).unwrap();
+    std::fs::write(dir.join("helper/helper.k"), "replicas = 7\n").unwrap();
+    let main = dir.join("main.k");
+    let text = format!(
+        "import .helper\n{}",
+        WEB_IN_SCOPE.replace("replicas = 2", "replicas = helper.replicas")
+    );
+    std::fs::write(&main, &text).unwrap();
+    let err = kcl::eval_files(&[&main], &[]);
+    std::fs::remove_dir_all(&dir).ok();
+    let msg = err.unwrap_err().to_string();
+    assert!(msg.contains("helper"), "original error kept: {msg}");
+    assert!(msg.contains("main.k"), "error names the manifest: {msg}");
+    assert!(
+        msg.contains("sibling package imports require the manifest to also `import fleetr`"),
+        "hint appended: {msg}"
+    );
+    assert!(!msg.contains("fleetr-virtual"), "{msg}");
+}
+
+#[test]
 fn type_error_without_import_fleetr_has_no_sibling_hint() {
     // A plain type error is unrelated to imports: no hint, whether or not
     // the manifest imports something resolvable or mentions a sibling
