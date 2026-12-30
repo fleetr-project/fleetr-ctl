@@ -1103,6 +1103,9 @@ fn merge_existing(kind: Kind, obj: &mut Value, existing: &Value) {
     // object carries it, a manifest normally does not, and writer values are
     // ignored, so carry the stored value or every re-apply looks like a change.
     obj["metadata"]["createRevision"] = existing["metadata"]["createRevision"].clone();
+    // uid is likewise server-assigned (fleetr-project/fleetr-api#111): carry the
+    // stored value so an unchanged manifest does not look like it clears the uid.
+    obj["metadata"]["uid"] = existing["metadata"]["uid"].clone();
 }
 
 /// Write one object; returns its result line.
