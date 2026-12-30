@@ -193,7 +193,7 @@ impl Client for InProcess {
         // archived records of compacted revisions are not replayed here.
         Ok(self
             .api
-            .audit_events(from.or(Some(self.api.compacted_revision()))))
+            .audit_events(from.or(Some(self.api.compacted_revision())))?)
     }
 
     fn list_with_rev(&self, kind: Kind) -> Result<(Vec<Value>, u64), Error> {
