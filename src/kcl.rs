@@ -30,6 +30,10 @@ const SCHEMA_FILE: &str = "fleetr.k";
 /// exists on disk.
 const VIRTUAL_DIR: &str = "/fleetr-virtual-manifest";
 
+/// Package name the evaluator derives from [`VIRTUAL_DIR`]'s last component;
+/// like the directory itself, it must never reach the user.
+const VIRTUAL_PACKAGE: &str = "fleetr-virtual-manifest";
+
 /// Fixed `kcl.mod` for the materialised package (the layout the language
 /// server needs for completion; see docs/kcl-ergonomics.md in fleetr-schema).
 const KCL_MOD: &str =
@@ -267,6 +271,28 @@ fn package_dir(schema: &str) -> Result<PathBuf, Error> {
     Ok(root)
 }
 
+/// Append relabels for the package forms the evaluator derives from
+/// [`VIRTUAL_DIR`], beyond the virtual file names themselves. A relative
+/// sibling import (`.helper`) in the un-imported form fails naming the
+/// virtual package: `pkgpath .fleetr-virtual-manifest.helper`,
+/// `Cannot find the module .helper from fleetr-virtual-manifest/helper`,
+/// `module '.fleetr-virtual-manifest.helper'`. Stripping the virtual
+/// package prefix leaves the import as the user wrote it (`.helper`,
+/// `helper`); a bare mention of the package becomes `manifest`. Call this
+/// after the virtual file relabels, which must match first.
+fn push_virtual_package_relabels(relabels: &mut Vec<(String, String)>) {
+    for (from, to) in [
+        (format!("{VIRTUAL_DIR}/"), String::new()),
+        (format!("{VIRTUAL_PACKAGE}/"), String::new()),
+        (format!(".{VIRTUAL_PACKAGE}."), ".".to_string()),
+        (format!("{VIRTUAL_PACKAGE}."), String::new()),
+        (format!(".{VIRTUAL_PACKAGE}"), ".".to_string()),
+        (VIRTUAL_PACKAGE.to_string(), "manifest".to_string()),
+    ] {
+        relabels.push((from, to));
+    }
+}
+
 fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Error> {
     if sources.is_empty() {
         return Err(Error::Manifest(
@@ -340,6 +366,7 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
                 exec.k_filename_list.push(virtual_name);
                 exec.k_code_list.push(s.code.clone());
             }
+            push_virtual_package_relabels(&mut relabels);
         }
     } else {
         // Un-imported form: the schema joins the manifest's package in memory.
@@ -366,6 +393,7 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
             exec.k_filename_list.push(virtual_name);
             exec.k_code_list.push(s.code.clone());
         }
+        push_virtual_package_relabels(&mut relabels);
     }
     let relabel = |msg: String| {
         let mut msg = msg;
