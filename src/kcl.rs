@@ -116,8 +116,35 @@ fn imports_fleetr(code: &str) -> bool {
     })
 }
 
-/// Import targets other than `fleetr` itself, as written (`helper`,
-/// `helper.sub`, `.helper`). Line-based like [`imports_fleetr`]: a
+/// KCL system modules (`STANDARD_SYSTEM_MODULES` in kcl-sema, kcl
+/// v0.13.3). They resolve in the un-imported form too, so an error naming
+/// one is never an unresolved sibling import: `import math` followed by
+/// `math.nope` fails with the same "attribute ... not found in 'module
+/// 'math''" wording as an unresolved sibling, and must not get the hint.
+/// A sibling package shadowing one of these names cannot be reached by a
+/// plain import anyway; a relative import (`.math`) still counts below.
+const SYSTEM_MODULES: [&str; 16] = [
+    "base32",
+    "base64",
+    "collection",
+    "crypto",
+    "datetime",
+    "duration",
+    "file",
+    "json",
+    "manifests",
+    "math",
+    "net",
+    "regex",
+    "runtime",
+    "template",
+    "units",
+    "yaml",
+];
+
+/// Import targets that can only be sibling packages, as written (`helper`,
+/// `helper.sub`, `.helper`): everything except `fleetr` itself and the
+/// system modules above. Line-based like [`imports_fleetr`]: a
 /// commented-out import does not count.
 fn other_imports(code: &str) -> Vec<String> {
     code.lines()
@@ -127,7 +154,10 @@ fn other_imports(code: &str) -> Vec<String> {
                 return None;
             }
             let target = tokens.next()?.trim_end_matches(';');
-            (target != "fleetr" && !target.starts_with("fleetr.")).then(|| target.to_string())
+            let top = target.split('.').next().unwrap_or("");
+            let sibling =
+                target.starts_with('.') || (top != "fleetr" && !SYSTEM_MODULES.contains(&top));
+            sibling.then(|| target.to_string())
         })
         .collect()
 }

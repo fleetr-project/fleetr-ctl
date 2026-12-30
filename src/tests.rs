@@ -1055,6 +1055,25 @@ fn type_error_without_import_fleetr_has_no_sibling_hint() {
     }
 }
 
+#[test]
+fn stdlib_attribute_error_without_import_fleetr_has_no_sibling_hint() {
+    // `math` is a KCL system module that resolves fine in the un-imported
+    // form, so an attribute error naming it is unrelated to sibling
+    // imports and must not get the hint, even though its wording
+    // ("attribute ... not found in 'module 'math''") matches the shape of
+    // an unresolved sibling import.
+    let msg = kcl::eval("main.k", "import math\nx = math.nope_not_found\n", &[])
+        .unwrap_err()
+        .to_string();
+    assert!(msg.contains("nope_not_found"), "original error kept: {msg}");
+    assert!(msg.contains("main.k"), "{msg}");
+    assert!(
+        !msg.contains("sibling package imports require"),
+        "no hint for a resolvable stdlib import: {msg}"
+    );
+    assert!(!msg.contains("fleetr-virtual"), "{msg}");
+}
+
 /// Deployment `web` written at 1000 ms (replicas 2) and again at 2000 ms (replicas 5).
 fn timed() -> InProcess {
     let mut c = InProcess::default();
