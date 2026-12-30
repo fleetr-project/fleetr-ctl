@@ -1010,6 +1010,51 @@ fn validate_with_a_missing_sibling_package_fails_with_a_located_error() {
     assert!(!msg.contains("fleetr-virtual"), "{msg}");
 }
 
+#[test]
+fn sibling_import_without_import_fleetr_gets_an_actionable_hint() {
+    // The sibling package exists beside the manifest, but sibling imports
+    // do not resolve in the un-imported form; the error must keep the
+    // evaluator's own text and append the `import fleetr` hint.
+    let dir = manifest_dir("sibling-unimported");
+    std::fs::create_dir_all(dir.join("helper")).unwrap();
+    std::fs::write(dir.join("helper/helper.k"), "replicas = 7\n").unwrap();
+    let main = dir.join("main.k");
+    let text = format!(
+        "import helper\n{}",
+        WEB_IN_SCOPE.replace("replicas = 2", "replicas = helper.replicas")
+    );
+    std::fs::write(&main, &text).unwrap();
+    let err = kcl::eval_files(&[&main], &[]);
+    std::fs::remove_dir_all(&dir).ok();
+    let msg = err.unwrap_err().to_string();
+    assert!(msg.contains("helper"), "original error kept: {msg}");
+    assert!(msg.contains("main.k"), "error names the manifest: {msg}");
+    assert!(
+        msg.contains("sibling package imports require the manifest to also `import fleetr`"),
+        "hint appended: {msg}"
+    );
+    assert!(!msg.contains("fleetr-virtual"), "{msg}");
+}
+
+#[test]
+fn type_error_without_import_fleetr_has_no_sibling_hint() {
+    // A plain type error is unrelated to imports: no hint, whether or not
+    // the manifest imports something resolvable or mentions a sibling
+    // import only in a comment.
+    for code in [
+        "x = Deployment {metadata.name = 5}\n",
+        "import math\nx = Deployment {metadata.name = 5}\n",
+        "# import helper\nx = Deployment {metadata.name = 5}\n",
+    ] {
+        let msg = kcl::eval("main.k", code, &[]).unwrap_err().to_string();
+        assert!(msg.contains("main.k"), "{msg}");
+        assert!(
+            !msg.contains("sibling package imports require"),
+            "no hint for {code:?}: {msg}"
+        );
+    }
+}
+
 /// Deployment `web` written at 1000 ms (replicas 2) and again at 2000 ms (replicas 5).
 fn timed() -> InProcess {
     let mut c = InProcess::default();
