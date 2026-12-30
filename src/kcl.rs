@@ -116,6 +116,70 @@ fn imports_fleetr(code: &str) -> bool {
     })
 }
 
+/// Import targets other than `fleetr` itself, as written (`helper`,
+/// `helper.sub`, `.helper`). Line-based like [`imports_fleetr`]: a
+/// commented-out import does not count.
+fn other_imports(code: &str) -> Vec<String> {
+    code.lines()
+        .filter_map(|line| {
+            let mut tokens = line.split_whitespace();
+            if tokens.next() != Some("import") {
+                return None;
+            }
+            let target = tokens.next()?.trim_end_matches(';');
+            (target != "fleetr" && !target.starts_with("fleetr.")).then(|| target.to_string())
+        })
+        .collect()
+}
+
+/// Hint appended when a sibling import cannot resolve in the un-imported
+/// form (see the `shortcut:` in [`eval_program`]).
+const SIBLING_IMPORT_HINT: &str = concat!(
+    "hint: sibling package imports require the manifest to also `import fleetr`; ",
+    "add `import fleetr` to switch to the form where sibling packages resolve ",
+    "beside the manifest"
+);
+
+/// True when `msg` is the evaluator failing to resolve one of `imports`,
+/// rather than an unrelated failure (a type error, a failed `check:`) in a
+/// manifest that happens to import something. The evaluator's wording is
+/// matched loosely, but the import target must be named in the message.
+fn is_unresolved_import(msg: &str, imports: &[String]) -> bool {
+    const RESOLUTION_FAILURES: [&str; 9] = [
+        "cannotfindmodule",
+        "cannot find",
+        "not found",
+        "failed to load",
+        "no such file",
+        "does not exist",
+        "unresolved",
+        "module not found",
+        "cannot resolve",
+    ];
+    let lower = msg.to_lowercase();
+    RESOLUTION_FAILURES.iter().any(|p| lower.contains(p))
+        && imports.iter().any(|target| {
+            // `.helper` and `helper.sub` are named by their top-level package.
+            let top = target
+                .trim_start_matches('.')
+                .split('.')
+                .next()
+                .unwrap_or("");
+            !top.is_empty() && msg.contains(top)
+        })
+}
+
+/// Append [`SIBLING_IMPORT_HINT`] to an un-imported-form evaluation error
+/// when it is an unresolved sibling import; otherwise return it unchanged.
+/// The original error text is kept, ahead of the hint.
+fn with_sibling_hint(msg: String, imports: &[String]) -> String {
+    if is_unresolved_import(&msg, imports) {
+        format!("{msg}\n{SIBLING_IMPORT_HINT}")
+    } else {
+        msg
+    }
+}
+
 /// FNV-1a hash, stable across runs and releases (unlike `DefaultHasher`), so
 /// the cache directory name only changes when the schema does.
 fn schema_hash(schema: &str) -> u64 {
@@ -197,7 +261,18 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
         disable_none: true,
         ..Default::default()
     };
-    if sources.iter().any(|s| imports_fleetr(&s.code)) {
+    let imported = sources.iter().any(|s| imports_fleetr(&s.code));
+    // Sibling imports only fail to resolve in the un-imported form; in the
+    // import form a missing sibling is a plain missing package, no hint.
+    let sibling_imports: Vec<String> = if imported {
+        Vec::new()
+    } else {
+        sources
+            .iter()
+            .flat_map(|s| other_imports(&s.code))
+            .collect()
+    };
+    if imported {
         // Import form: the schema lives on disk as package `fleetr`. Passing it
         // as an external package (not only `work_dir`) is what lets a manifest
         // outside the package directory import it: the loader otherwise looks
@@ -272,8 +347,18 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
     // A type error comes back as `Err`, a failed `check:` as `Ok` with a message;
     // both are failures.
     let result = match API::default().exec_program(&exec) {
-        Err(e) => return Err(Error::Manifest(relabel(format!("{e:#}")))),
-        Ok(r) if !r.err_message.is_empty() => return Err(Error::Manifest(relabel(r.err_message))),
+        Err(e) => {
+            return Err(Error::Manifest(with_sibling_hint(
+                relabel(format!("{e:#}")),
+                &sibling_imports,
+            )))
+        }
+        Ok(r) if !r.err_message.is_empty() => {
+            return Err(Error::Manifest(with_sibling_hint(
+                relabel(r.err_message),
+                &sibling_imports,
+            )))
+        }
         Ok(r) => r,
     };
     collect_objects(&result.json_result)
