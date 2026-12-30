@@ -1182,12 +1182,9 @@ fn plan_apply(
     audit: &Audit,
     output: Output,
 ) -> Result<String, Error> {
-    // A real write is refused without an actor, so a dry run must be too.
-    // shortcut: mirrors `check_audit` in fleetr-api (pub(crate) there); call it once
-    // fleetr-api exports it, so the rule cannot drift.
-    if audit.actor.trim().is_empty() {
-        return Err(Error::Api(ApiError::MissingActor));
-    }
+    // A real write is refused without an actor, so a dry run must be too; run
+    // the server's own audit check so the rule cannot drift (fleetr-api#115).
+    fleetr_api::api::check_audit(audit)?;
     let objs = parse_objects(items)?;
     // Validate everything first: a real apply rejects an invalid object at its write, and a
     // dry run must not report success for a manifest the server would refuse.

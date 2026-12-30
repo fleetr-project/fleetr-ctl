@@ -3,11 +3,10 @@
 //! `fleetr dev`). A network client implements the same trait later.
 
 use crate::Error;
-use fleetr_api::api::{Api, Audit, Event, Resource};
+use fleetr_api::api::{Api, Audit, Event};
 use fleetr_api::http::{LogQuery, MetricsQuery, MetricsReport};
 use fleetr_api::types::{
-    Binding, Deployment, Ingress, Kind, Lease, Node, Pod, Reason, Role, Service, ValidationError,
-    Volume, VolumeClaim,
+    Binding, Deployment, Ingress, Kind, Lease, Node, Pod, Role, Service, Volume, VolumeClaim,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -130,22 +129,9 @@ pub fn validate_update(kind: Kind, obj: &Value, existing: &Value) -> Result<(), 
     by_kind!(kind, T => {
         let new = from_value::<T>(obj.clone())?;
         let stored = from_value::<T>(existing.clone())?;
-        // Reuse the server's per-kind rules so they cannot drift from `Api::update`.
-        let mut errs = new.immutable_changes(&stored);
-        // shortcut: mirrors the `metadata.owner` check in fleetr-api's `merge_update`
-        // (pub(crate) there, unlike `immutable_changes`); call it once fleetr-api
-        // exposes a dry-run or validate-update path for the whole update.
-        if new.meta().owner != stored.meta().owner {
-            errs.push(ValidationError {
-                path: "metadata.owner".into(),
-                reason: Reason::Immutable,
-            });
-        }
-        if errs.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::Api(fleetr_api::api::Error::Invalid(errs)))
-        }
+        // The server's own whole-update check, so the rules cannot drift from
+        // `Api::update` (fleetr-api#115).
+        Ok(fleetr_api::api::validate_update(&stored, &new)?)
     })
 }
 
