@@ -25,8 +25,8 @@
 //! half is aligned on that overlap, so the common cap-slide case repeats nothing.
 
 use crate::{
-    audit_line, audit_table, audit_widths, column_cell, describe_render, describe_value,
-    object_table, Client,
+    audit_line, audit_table, audit_widths, check_tail, column_cell, describe_render,
+    describe_value, object_table, tail_lines, Client,
 };
 use crate::{columns, event_json, event_type, kind_name, Cli, Command, Error, Output};
 use fleetr_api::api::{Error as ApiError, Event, EventType};
@@ -91,8 +91,9 @@ pub fn stream(
         Command::Logs {
             ref pod,
             follow: true,
+            tail,
             ..
-        } => follow_logs(client, pod, cli.output, emit, idle),
+        } => follow_logs(client, pod, tail, cli.output, emit, idle),
         _ => Err(Error::Manifest(
             "this command does not stream; use `run`".into(),
         )),
@@ -352,13 +353,18 @@ fn follow_audit(
 fn follow_logs(
     client: &dyn Client,
     pod: &str,
+    tail: Option<usize>,
     output: Output,
     emit: &mut dyn FnMut(&str) -> Flow,
     idle: &mut dyn FnMut() -> Flow,
 ) -> Result<(), Error> {
+    check_tail(tail)?;
     let mut out = LogOutput::new(pod, output);
+    // `--tail` trims what is shown from a snapshot (the initial one, and a
+    // resync re-show below); `seen` keeps the full snapshot so alignment of
+    // later polls is unchanged, and new lines print as they arrive.
     let mut seen = client.logs(pod, &fleetr_api::http::LogQuery::default())?;
-    if out.text(&seen, emit) == Flow::Stop {
+    if out.text(tail_lines(&seen, tail), emit) == Flow::Stop {
         return Ok(());
     }
     loop {
@@ -398,7 +404,7 @@ fn follow_logs(
                     {
                         return Ok(());
                     }
-                    if out.text(&current, emit) == Flow::Stop {
+                    if out.text(tail_lines(&current, tail), emit) == Flow::Stop {
                         return Ok(());
                     }
                 }
