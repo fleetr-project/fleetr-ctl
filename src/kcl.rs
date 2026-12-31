@@ -18,8 +18,9 @@
 //! form. In the un-imported form that takes a temporary package directory
 //! holding the schema and the manifest texts, with the manifest's directory
 //! entries linked beside them (see `materialise_sibling_package`); an
-//! in-memory source has no directory to link, so its sibling imports keep
-//! failing with a hint.
+//! in-memory source has no directory to link or anchor at, so its sibling
+//! imports keep failing in either form, with a hint to evaluate the
+//! manifest from its real path.
 
 use crate::Error;
 use kcl_api::gpyrpc::{Argument, ExecProgramArgs, ExternalPkg};
@@ -208,8 +209,8 @@ fn is_unresolved_import(msg: &str, imports: &[String]) -> bool {
         })
 }
 
-/// Append [`SIBLING_IMPORT_HINT`] to an un-imported-form evaluation error
-/// when it is an unresolved sibling import; otherwise return it unchanged.
+/// Append [`SIBLING_IMPORT_HINT`] to an evaluation error when it is an
+/// unresolved sibling import; otherwise return it unchanged.
 /// The original error text is kept, ahead of the hint.
 fn with_sibling_hint(msg: String, imports: &[String]) -> String {
     if is_unresolved_import(&msg, imports) {
@@ -531,16 +532,17 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
         ..Default::default()
     };
     let imported = sources.iter().any(|s| imports_fleetr(&s.code));
-    // Sibling imports only fail to resolve in the un-imported form; in the
-    // import form a missing sibling is a plain missing package, no hint.
-    let mut sibling_imports: Vec<String> = if imported {
-        Vec::new()
-    } else {
-        sources
-            .iter()
-            .flat_map(|s| other_imports(&s.code))
-            .collect()
-    };
+    // Sibling imports fail to resolve whenever the sources are not all real
+    // paths, in either form: in-memory sources evaluate under virtual names
+    // with no directory to resolve against. Collect them for the hint (and,
+    // in the un-imported form, to decide whether to materialise the
+    // temporary package below); the branches where real paths anchor the
+    // imports clear the list, since a missing sibling there is a plain
+    // missing package, no hint.
+    let mut sibling_imports: Vec<String> = sources
+        .iter()
+        .flat_map(|s| other_imports(&s.code))
+        .collect();
     // Held until evaluation finishes so the temporary package (when the
     // un-imported sibling form below materialises one) outlives it.
     let mut temp_package: Option<TempPackage> = None;
@@ -556,6 +558,8 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
             pkg_path: root.join("fleetr").display().to_string(),
         }];
         if sources.iter().all(|s| s.path.is_some()) {
+            // A missing sibling here is a plain missing package: no hint.
+            sibling_imports.clear();
             // Real paths with supplied text: sibling imports resolve
             // relative to each manifest, and the supplied text is evaluated
             // even when it differs from disk (probed against kcl v0.13.3;
