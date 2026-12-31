@@ -501,6 +501,114 @@ fn logs_historical_query_flags_build_the_exact_query() {
     assert!(ctl(&mut c, "logs gone --since 2000 --until 1000", "").is_err());
 }
 
+#[test]
+fn logs_tail_keeps_exactly_the_last_n_lines() {
+    // Trailing newline: the trimmed text keeps it, and the last line is the
+    // one it terminates (not an empty line after it).
+    let mut c = pod_with_logs("one\ntwo\nthree\n");
+    assert_eq!(ok(&mut c, "logs p --tail 2", ""), "two\nthree\n");
+    assert_eq!(ok(&mut c, "logs p --tail 1", ""), "three\n");
+    // `-o json` wraps the fetched text, so it is trimmed the same way.
+    assert_eq!(ok(&mut c, "logs p --tail 2 -o json", ""), "two\nthree\n");
+    // A final partial line counts as a line and stays partial.
+    let mut c = pod_with_logs("one\ntwo\nthree");
+    assert_eq!(ok(&mut c, "logs p --tail 2", ""), "two\nthree");
+    assert_eq!(ok(&mut c, "logs p --tail 1", ""), "three");
+    // Blank lines are lines too.
+    let mut c = pod_with_logs("one\n\nthree\n");
+    assert_eq!(ok(&mut c, "logs p --tail 2", ""), "\nthree\n");
+    // N covering every line (or more) returns the input byte-identical,
+    // with or without a trailing newline; empty output stays empty.
+    for text in ["one\ntwo\n", "one\ntwo", "only\n", "only", ""] {
+        let mut c = pod_with_logs(text);
+        assert_eq!(ok(&mut c, "logs p --tail 99", ""), text, "{text:?}");
+        assert_eq!(ok(&mut c, "logs p", ""), text, "{text:?}");
+    }
+    // `--tail 0` is rejected before the client is called: a missing Pod
+    // would otherwise answer NotFound first.
+    let mut c = InProcess::default();
+    let err = ctl(&mut c, "logs gone --tail 0", "")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--tail must be at least 1"), "{err}");
+}
+
+#[test]
+fn logs_tail_trims_the_historical_query_result() {
+    // The in-process fake holds no stored history, so a fake client stands in
+    // for the stored-log route and returns a canned query result.
+    struct StoredLogs;
+    impl Client for StoredLogs {
+        fn get(&self, _: Kind, _: &str, _: Option<u64>) -> Result<Value, Error> {
+            unimplemented!()
+        }
+        fn list(&self, _: Kind, _: Option<u64>) -> Result<Vec<Value>, Error> {
+            unimplemented!()
+        }
+        fn create(&mut self, _: Kind, _: Value, _: Audit) -> Result<Value, Error> {
+            unimplemented!()
+        }
+        fn update(&mut self, _: Kind, _: Value, _: Audit) -> Result<Value, Error> {
+            unimplemented!()
+        }
+        fn delete(&mut self, _: Kind, _: &str, _: Audit) -> Result<u64, Error> {
+            unimplemented!()
+        }
+        fn revision_at_time(&self, _: u64) -> Result<u64, Error> {
+            unimplemented!()
+        }
+        fn audit(&self, _: Option<u64>) -> Result<Vec<Event>, Error> {
+            unimplemented!()
+        }
+        fn logs(&self, pod: &str, q: &fleetr_api::http::LogQuery) -> Result<String, Error> {
+            assert_eq!(pod, "gone");
+            assert_eq!(q.since_ms, Some(1000));
+            assert_eq!(q.labels["app"], "web");
+            Ok("old\nmid\nnew\n".into())
+        }
+        fn top(
+            &self,
+            _: &fleetr_api::http::MetricsQuery,
+        ) -> Result<fleetr_api::http::MetricsReport, Error> {
+            unimplemented!()
+        }
+    }
+    let cli = Cli::try_parse_from([
+        "ctl", "logs", "gone", "--since", "1000", "-l", "app=web", "--tail", "2",
+    ])
+    .unwrap();
+    let out = run(cli, &mut StoredLogs, &mut |_| unreachable!()).unwrap();
+    assert_eq!(out, "mid\nnew\n");
+}
+
+#[test]
+fn logs_tail_with_follow_trims_the_initial_snapshot_only() {
+    // The initial snapshot is trimmed to the last N lines; lines arriving
+    // after that print as they come (the full snapshot still aligns polls,
+    // so nothing already shown repeats).
+    let c = pod_with_logs("one\ntwo\nthree\n");
+    let steps: Vec<Step> = vec![append_logs("four\n"), append_logs("five\n")];
+    let (out, r) = streamed(c, "logs p -f --tail 2", steps);
+    r.unwrap();
+    assert_eq!(out.concat(), "two\nthree\nfour\nfive\n");
+    // A resync re-show is a snapshot too, so it is trimmed the same way.
+    let c = pod_with_logs("one\ntwo\nthree\n");
+    let steps: Vec<Step> = vec![Box::new(|c: &mut InProcess| {
+        c.logs.insert("p".into(), "boot\nready\nserving\n".into());
+    })];
+    let (out, r) = streamed(c, "logs p -f --tail 1", steps);
+    r.unwrap();
+    let text = out.concat();
+    assert!(text.starts_with("three\n[fleetr: "), "{text}");
+    assert!(text.ends_with("serving\n"), "{text}");
+    assert!(!text.contains("boot"), "{text}");
+    // `--tail 0` with `-f` is rejected before the client is called.
+    let c = InProcess::default();
+    let (_, r) = streamed(c, "logs gone -f --tail 0", vec![]);
+    let err = r.unwrap_err().to_string();
+    assert!(err.contains("--tail must be at least 1"), "{err}");
+}
+
 const BARE_POD: &str = r#"{"kind":"Pod","metadata":{"name":"p"},"spec":{"containers":[{"name":"a","image":"oci:/i"}]}}"#;
 
 #[test]

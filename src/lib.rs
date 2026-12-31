@@ -193,6 +193,11 @@ pub enum Command {
         /// combined with `--since`, `--until` or `-l`.
         #[arg(short = 'f', long, conflicts_with_all = ["since", "until", "selector"])]
         follow: bool,
+        /// Show only the last N lines of the output (N >= 1). With `-f` this
+        /// trims the initial snapshot (and any resync re-show); lines arriving
+        /// after that print as they come.
+        #[arg(long, value_name = "N")]
+        tail: Option<usize>,
         /// Stored logs at or after this time: RFC 3339
         /// (`2026-12-14T03:00:00Z`, `...+09:00`) or epoch milliseconds.
         #[arg(long, value_name = "TIME", value_parser = parse_time)]
@@ -365,6 +370,43 @@ pub fn parse_time(s: &str) -> Result<u64, String> {
         });
     }
     parse_rfc3339(s).ok_or_else(|| format!("invalid time {s:?}: {TIME_FORMATS}"))
+}
+
+/// Reject `--tail 0` before any client call, like the `top --window` range
+/// check, so a typo never reaches the server as a different query.
+pub(crate) fn check_tail(tail: Option<usize>) -> Result<(), Error> {
+    if tail == Some(0) {
+        return Err(Error::Manifest("--tail must be at least 1 (got 0)".into()));
+    }
+    Ok(())
+}
+
+/// The last `tail` lines of `text` (all of it when `tail` is `None` or covers
+/// every line). A final partial line counts as a line, and the trailing-newline
+/// shape is preserved: the result is always a suffix of `text`, so trimmed
+/// output ends with a newline exactly when the fetched text did.
+pub(crate) fn tail_lines(text: &str, tail: Option<usize>) -> &str {
+    let Some(tail) = tail else { return text };
+    if tail == 0 {
+        return "";
+    }
+    let newlines = text.bytes().filter(|&b| b == b'\n').count();
+    // A trailing newline terminates the last line instead of starting a new
+    // one; without it, the partial final line is a line of its own.
+    let lines = if text.is_empty() || text.ends_with('\n') {
+        newlines
+    } else {
+        newlines + 1
+    };
+    if tail >= lines {
+        return text;
+    }
+    // The kept lines start just after the (lines - tail)-th newline.
+    let skip = lines - tail;
+    match text.match_indices('\n').nth(skip - 1) {
+        Some((i, _)) => &text[i + 1..],
+        None => text,
+    }
 }
 
 /// `--since`/`--until`/`-l` values -> the historical [`LogQuery`], rejecting
@@ -673,14 +715,19 @@ pub fn run(
         Command::Logs {
             ref pod,
             follow,
+            tail,
             since,
             until,
             ref selector,
         } => {
+            check_tail(tail)?;
             if follow {
                 return Err(streaming_only("logs -f"));
             }
-            client.logs(pod, &log_query(since, until, selector)?)
+            // Trim the fetched text itself, so `-o json` (which wraps that
+            // text) is trimmed the same way as the plain form.
+            let text = client.logs(pod, &log_query(since, until, selector)?)?;
+            Ok(tail_lines(&text, tail).to_string())
         }
         Command::Top { target, window } => {
             // Reject an out-of-range window before calling the client, so a
