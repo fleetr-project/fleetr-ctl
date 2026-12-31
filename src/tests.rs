@@ -1007,6 +1007,10 @@ fn validate_with_a_missing_sibling_package_fails_with_a_located_error() {
     let msg = err.unwrap_err().to_string();
     assert!(msg.contains("helper"), "error names the package: {msg}");
     assert!(msg.contains("main.k"), "error names the manifest: {msg}");
+    assert!(
+        !msg.contains("sibling package imports resolve beside"),
+        "no hint when the path is real: {msg}"
+    );
     assert!(!msg.contains("fleetr-virtual"), "{msg}");
 }
 
@@ -1151,13 +1155,18 @@ fn sibling_import_without_a_real_path_gets_an_actionable_hint() {
 fn sibling_import_from_an_in_memory_source_fails_in_the_import_form_too() {
     // Adding `import fleetr` does not rescue an in-memory source: it still
     // evaluates under virtual names with no directory to resolve siblings
-    // against. Only a real path (either form) resolves them.
+    // against. Only a real path (either form) resolves them, and the error
+    // carries the same real-path hint as the un-imported form.
     let text = "import fleetr\nimport helper\n".to_string()
         + &WEB_IN_SCOPE
             .replace("Deployment", "fleetr.Deployment")
             .replace("replicas = 2", "replicas = helper.replicas");
     let msg = kcl::eval("main.k", &text, &[]).unwrap_err().to_string();
     assert!(msg.contains("helper"), "names the sibling: {msg}");
+    assert!(
+        msg.contains("sibling package imports resolve beside a manifest file on disk"),
+        "hint appended: {msg}"
+    );
     assert!(!msg.contains("fleetr-virtual"), "{msg}");
 }
 
