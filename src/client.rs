@@ -1,6 +1,7 @@
 //! The API surface `ctl` talks to, as a trait over JSON objects, plus an in-process
-//! implementation on top of [`fleetr_api::api::Api`] (used by tests and later by
-//! `fleetr dev`). A network client implements the same trait later.
+//! implementation on top of [`fleetr_api::api::Api`] (used by tests and by
+//! `fleetr dev`). The network client (`NetClient` in the integration repo)
+//! implements the same trait over HTTP.
 
 use crate::Error;
 use fleetr_api::api::{Api, Audit, Event};
@@ -33,8 +34,9 @@ pub trait Client {
     fn top(&self, query: &MetricsQuery) -> Result<MetricsReport, Error>;
     /// The objects of `kind` now, with the revision they were read at. Watching from that
     /// revision with [`Client::events_after`] misses nothing and repeats nothing.
-    // shortcut: only `InProcess` streams; the network client (fleetr `NetClient`) needs a
-    // list-with-revision call and a watch/poll route on the API HTTP server first.
+    // The default does not stream; `InProcess` and the network client
+    // (`NetClient` in the integration repo, over the API watch route)
+    // override both this and `events_after`.
     fn list_with_rev(&self, _kind: Kind) -> Result<(Vec<Value>, u64), Error> {
         Err(no_streaming())
     }
@@ -135,9 +137,10 @@ pub fn validate_update(kind: Kind, obj: &Value, existing: &Value) -> Result<(), 
     })
 }
 
-/// In-process server. `logs` stands in for the agent's per-Pod log segments.
-// shortcut: logs are a plain map until fleetr-agent#2 defines log segments; replace
-// with a reader over those segments then.
+/// In-process server. `logs` is seeded by the caller (tests, `fleetr dev`)
+/// and stands in for the agent's per-Pod log segments: there is no agent or
+/// segment directory in-process, so the plain map is the intended design,
+/// like the seeded `metrics` report below.
 #[derive(Default)]
 pub struct InProcess {
     pub api: Api,

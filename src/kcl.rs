@@ -174,9 +174,9 @@ fn other_imports(code: &str) -> Vec<String> {
 /// has no real path to anchor it at (see the `shortcut:` in
 /// [`eval_program`]).
 const SIBLING_IMPORT_HINT: &str = concat!(
-    "hint: sibling package imports require the manifest to also `import fleetr`; ",
-    "add `import fleetr` to switch to the form where sibling packages resolve ",
-    "beside the manifest"
+    "hint: sibling package imports resolve beside a manifest file on disk; ",
+    "evaluate the manifest from its real path (an in-memory source has no ",
+    "directory to resolve against, in either form)"
 );
 
 /// True when `msg` is the evaluator failing to resolve one of `imports`,
@@ -608,13 +608,13 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
     } else {
         // Un-imported form: the schema joins the manifest's package in memory.
         // shortcut: sibling package imports do not resolve for in-memory
-        // sources (the virtual names have no directory to resolve against,
-        // and giving the evaluator the real path alongside the virtual
-        // schema evaluates to an empty program, probed against kcl
-        // v0.13.3); those manifests also `import fleetr`, as the hint
-        // says. Sources with real paths take the temporary-package form
-        // above instead. Revisit if the evaluator learns to anchor
-        // in-memory sources at a directory.
+        // sources, in either form (the virtual names have no directory to
+        // resolve against, and giving the evaluator the real path alongside
+        // the virtual schema evaluates to an empty program, probed against
+        // kcl v0.13.3). Sources with real paths resolve siblings in both
+        // forms: the import form anchors at the manifest, the un-imported
+        // form takes the temporary-package form above. Revisit if the
+        // evaluator learns to anchor in-memory sources at a directory.
         // hypothesis (verified by the `real_path` tests): when the name given
         // to the evaluator exists on disk it is resolved as a real file and
         // the supplied text is not evaluated, giving an empty result.
