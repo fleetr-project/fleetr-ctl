@@ -398,7 +398,12 @@ fn materialise_sibling_package(
     let root = loop {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("fleetr-manifest-{}-{n}", std::process::id()));
-        match std::fs::create_dir(&root) {
+        // Mode 0700 from creation: the directory holds copies of the
+        // manifest texts and links to every entry beside them, so other
+        // local users must not list or read it even when the manifest
+        // directory itself is private.
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(&root) {
             Ok(()) => break root,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -410,6 +415,19 @@ fn materialise_sibling_package(
         }
     };
     let package = TempPackage { root };
+    // The creation mode is still masked by umask; pin it to exactly 0700
+    // before anything is written inside (the guard cleans up on error).
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&package.root, std::fs::Permissions::from_mode(0o700)).map_err(
+            |e| {
+                Error::Manifest(format!(
+                    "cannot materialise the manifest package at {}: {e}",
+                    package.root.display()
+                ))
+            },
+        )?;
+    }
     let write = |name: &str, body: &str| -> Result<PathBuf, Error> {
         let path = package.root.join(name);
         std::fs::write(&path, body).map_err(|e| {
@@ -728,6 +746,24 @@ mod tests {
             "replicas = 7\n",
             "removing the package removes links, not their targets"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sibling_package_root_is_private() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("private");
+        std::fs::create_dir_all(dir.join("helper")).unwrap();
+        std::fs::write(dir.join("helper/helper.k"), "replicas = 7\n").unwrap();
+        let (package, _, _) = materialise_sibling_package(&[source(&dir)], "schema\n")
+            .unwrap()
+            .expect("one directory cannot collide");
+        let mode = std::fs::metadata(&package.root).unwrap().mode() & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "temporary package root has no group/other permission bits"
+        );
+        drop(package);
         std::fs::remove_dir_all(&dir).ok();
     }
 
