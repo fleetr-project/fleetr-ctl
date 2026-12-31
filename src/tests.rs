@@ -1123,8 +1123,8 @@ fn missing_sibling_without_import_fleetr_is_a_plain_located_error() {
 #[test]
 fn sibling_import_without_a_real_path_gets_an_actionable_hint() {
     // An in-memory source has no directory to resolve siblings against;
-    // the error keeps the evaluator's own text and appends the
-    // `import fleetr` hint, for plain and relative imports alike.
+    // the error keeps the evaluator's own text and appends the real-path
+    // hint, for plain and relative imports alike.
     for import in ["import helper", "import .helper"] {
         let text = format!(
             "{import}\n{}",
@@ -1140,11 +1140,25 @@ fn sibling_import_without_a_real_path_gets_an_actionable_hint() {
             "{import}: names the manifest: {msg}"
         );
         assert!(
-            msg.contains("sibling package imports require the manifest to also `import fleetr`"),
+            msg.contains("sibling package imports resolve beside a manifest file on disk"),
             "{import}: hint appended: {msg}"
         );
         assert!(!msg.contains("fleetr-virtual"), "{import}: {msg}");
     }
+}
+
+#[test]
+fn sibling_import_from_an_in_memory_source_fails_in_the_import_form_too() {
+    // Adding `import fleetr` does not rescue an in-memory source: it still
+    // evaluates under virtual names with no directory to resolve siblings
+    // against. Only a real path (either form) resolves them.
+    let text = "import fleetr\nimport helper\n".to_string()
+        + &WEB_IN_SCOPE
+            .replace("Deployment", "fleetr.Deployment")
+            .replace("replicas = 2", "replicas = helper.replicas");
+    let msg = kcl::eval("main.k", &text, &[]).unwrap_err().to_string();
+    assert!(msg.contains("helper"), "names the sibling: {msg}");
+    assert!(!msg.contains("fleetr-virtual"), "{msg}");
 }
 
 #[test]
