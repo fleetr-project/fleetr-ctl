@@ -1011,56 +1011,140 @@ fn validate_with_a_missing_sibling_package_fails_with_a_located_error() {
 }
 
 #[test]
-fn sibling_import_without_import_fleetr_gets_an_actionable_hint() {
-    // The sibling package exists beside the manifest, but sibling imports
-    // do not resolve in the un-imported form; the error must keep the
-    // evaluator's own text and append the `import fleetr` hint.
-    let dir = manifest_dir("sibling-unimported");
-    std::fs::create_dir_all(dir.join("helper")).unwrap();
-    std::fs::write(dir.join("helper/helper.k"), "replicas = 7\n").unwrap();
+fn sibling_import_without_import_fleetr_resolves_beside_the_manifest() {
+    // Plain and relative sibling imports evaluate in the un-imported form
+    // when the manifest has a real path, with the schema names still
+    // unqualified. A bogus `fleetr.k` beside the manifest must not shadow
+    // the generated schema, and the supplied text is what evaluates.
+    for import in ["import helper", "import .helper"] {
+        let dir = manifest_dir("sibling-unimported");
+        std::fs::create_dir_all(dir.join("helper")).unwrap();
+        std::fs::write(dir.join("helper/helper.k"), "replicas = 7\n").unwrap();
+        std::fs::write(dir.join("fleetr.k"), "Deployment = {}\n").unwrap();
+        let main = dir.join("main.k");
+        std::fs::write(&main, "this is not evaluated\n").unwrap();
+        let text = format!(
+            "{import}\n{}",
+            WEB_IN_SCOPE.replace("replicas = 2", "replicas = helper.replicas")
+        );
+        let objs = kcl::eval_named_files(&[(&main, &text)], &[]);
+        std::fs::remove_dir_all(&dir).ok();
+        let objs = objs.unwrap_or_else(|e| panic!("{import}: {e}"));
+        assert_eq!(objs.len(), 1, "{import}: {objs:?}");
+        assert_eq!(objs[0]["spec"]["replicas"], 7, "{import}: from helper");
+    }
+}
+
+#[test]
+fn single_file_and_nested_sibling_imports_resolve_without_import_fleetr() {
+    // A single-file `helper.k` sibling, and a sibling package whose own
+    // plain import of a further sibling must resolve from the package root.
+    let dir = manifest_dir("sibling-unimported-nested");
+    std::fs::write(dir.join("helper.k"), "replicas = 7\n").unwrap();
     let main = dir.join("main.k");
     let text = format!(
         "import helper\n{}",
         WEB_IN_SCOPE.replace("replicas = 2", "replicas = helper.replicas")
     );
     std::fs::write(&main, &text).unwrap();
-    let err = kcl::eval_files(&[&main], &[]);
+    let objs = kcl::eval_files(&[&main], &[]);
+    std::fs::remove_file(dir.join("helper.k")).unwrap();
+    std::fs::create_dir_all(dir.join("helper")).unwrap();
+    std::fs::create_dir_all(dir.join("other")).unwrap();
+    std::fs::write(dir.join("other/other.k"), "base = 7\n").unwrap();
+    std::fs::write(
+        dir.join("helper/helper.k"),
+        "import other\nreplicas = other.base\n",
+    )
+    .unwrap();
+    let nested = kcl::eval_files(&[&main], &[]);
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(objs.unwrap()[0]["spec"]["replicas"], 7);
+    assert_eq!(nested.unwrap()[0]["spec"]["replicas"], 7);
+}
+
+#[test]
+fn type_error_inside_a_sibling_reports_the_sibling_file() {
+    // The sibling is reached through a temporary package directory; its
+    // errors must name the real sibling file as given, never the
+    // temporary directory.
+    let (dir, rel_dir) = relative_manifest_dir("sibling-unimported-err");
+    std::fs::create_dir_all(dir.join("helper")).unwrap();
+    std::fs::write(dir.join("helper/helper.k"), "replicas: int = \"seven\"\n").unwrap();
+    let text = format!(
+        "import helper\n{}",
+        WEB_IN_SCOPE.replace("replicas = 2", "replicas = helper.replicas")
+    );
+    std::fs::write(dir.join("main.k"), &text).unwrap();
+    let rel = format!("{rel_dir}/main.k");
+    let err = kcl::eval_named_files(&[(std::path::Path::new(&rel), &text)], &[]);
     std::fs::remove_dir_all(&dir).ok();
     let msg = err.unwrap_err().to_string();
-    assert!(msg.contains("helper"), "original error kept: {msg}");
-    assert!(msg.contains("main.k"), "error names the manifest: {msg}");
+    assert!(msg.contains("expected int"), "{msg}");
     assert!(
-        msg.contains("sibling package imports require the manifest to also `import fleetr`"),
-        "hint appended: {msg}"
+        msg.contains(&format!("{rel_dir}/helper/helper.k:")),
+        "error names the sibling file as given: {msg}"
+    );
+    assert!(
+        !msg.contains("fleetr-manifest-"),
+        "no temporary name: {msg}"
     );
     assert!(!msg.contains("fleetr-virtual"), "{msg}");
 }
 
 #[test]
-fn relative_sibling_import_without_import_fleetr_gets_hint_without_virtual_name() {
-    // A relative sibling import (`.helper`) names the virtual package
-    // itself in the evaluator's error; relabelling must not let the
-    // internal `fleetr-virtual-manifest` name reach the user, while the
-    // sibling-import hint and the original error meaning are kept.
-    let dir = manifest_dir("sibling-relative-unimported");
-    std::fs::create_dir_all(dir.join("helper")).unwrap();
-    std::fs::write(dir.join("helper/helper.k"), "replicas = 7\n").unwrap();
-    let main = dir.join("main.k");
+fn missing_sibling_without_import_fleetr_is_a_plain_located_error() {
+    // With a real path the sibling would resolve if it existed, so a
+    // missing one is a plain missing package: no `import fleetr` hint, and
+    // locations name the manifest as given.
+    let (dir, rel_dir) = relative_manifest_dir("sibling-unimported-missing");
     let text = format!(
         "import .helper\n{}",
         WEB_IN_SCOPE.replace("replicas = 2", "replicas = helper.replicas")
     );
-    std::fs::write(&main, &text).unwrap();
-    let err = kcl::eval_files(&[&main], &[]);
+    std::fs::write(dir.join("main.k"), &text).unwrap();
+    let rel = format!("{rel_dir}/main.k");
+    let err = kcl::eval_named_files(&[(std::path::Path::new(&rel), &text)], &[]);
     std::fs::remove_dir_all(&dir).ok();
     let msg = err.unwrap_err().to_string();
-    assert!(msg.contains("helper"), "original error kept: {msg}");
-    assert!(msg.contains("main.k"), "error names the manifest: {msg}");
+    assert!(msg.contains("helper"), "error names the package: {msg}");
+    assert!(msg.contains(&rel), "error names the path as given: {msg}");
     assert!(
-        msg.contains("sibling package imports require the manifest to also `import fleetr`"),
-        "hint appended: {msg}"
+        !msg.contains("sibling package imports require"),
+        "no hint when the path is real: {msg}"
+    );
+    assert!(
+        !msg.contains("fleetr-manifest-"),
+        "no temporary name: {msg}"
     );
     assert!(!msg.contains("fleetr-virtual"), "{msg}");
+}
+
+#[test]
+fn sibling_import_without_a_real_path_gets_an_actionable_hint() {
+    // An in-memory source has no directory to resolve siblings against;
+    // the error keeps the evaluator's own text and appends the
+    // `import fleetr` hint, for plain and relative imports alike.
+    for import in ["import helper", "import .helper"] {
+        let text = format!(
+            "{import}\n{}",
+            WEB_IN_SCOPE.replace("replicas = 2", "replicas = helper.replicas")
+        );
+        let msg = kcl::eval("main.k", &text, &[]).unwrap_err().to_string();
+        assert!(
+            msg.contains("helper"),
+            "{import}: original error kept: {msg}"
+        );
+        assert!(
+            msg.contains("main.k"),
+            "{import}: names the manifest: {msg}"
+        );
+        assert!(
+            msg.contains("sibling package imports require the manifest to also `import fleetr`"),
+            "{import}: hint appended: {msg}"
+        );
+        assert!(!msg.contains("fleetr-virtual"), "{import}: {msg}");
+    }
 }
 
 #[test]

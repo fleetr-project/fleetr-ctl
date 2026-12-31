@@ -14,8 +14,12 @@
 //! names are shared, and each file that needs schema names imports `fleetr`
 //! itself (KCL imports are per file). A manifest evaluated under its real
 //! path (see [`eval_named_files`]) may also import sibling packages beside it
-//! (`import helper` with `helper/helper.k` next to the manifest), in the
-//! import form.
+//! (`import helper` with `helper/helper.k` next to the manifest), in either
+//! form. In the un-imported form that takes a temporary package directory
+//! holding the schema and the manifest texts, with the manifest's directory
+//! entries linked beside them (see `materialise_sibling_package`); an
+//! in-memory source has no directory to link, so its sibling imports keep
+//! failing with a hint.
 
 use crate::Error;
 use kcl_api::gpyrpc::{Argument, ExecProgramArgs, ExternalPkg};
@@ -166,8 +170,9 @@ fn other_imports(code: &str) -> Vec<String> {
         .collect()
 }
 
-/// Hint appended when a sibling import cannot resolve in the un-imported
-/// form (see the `shortcut:` in [`eval_program`]).
+/// Hint appended when a sibling import cannot resolve because the source
+/// has no real path to anchor it at (see the `shortcut:` in
+/// [`eval_program`]).
 const SIBLING_IMPORT_HINT: &str = concat!(
     "hint: sibling package imports require the manifest to also `import fleetr`; ",
     "add `import fleetr` to switch to the form where sibling packages resolve ",
@@ -271,26 +276,216 @@ fn package_dir(schema: &str) -> Result<PathBuf, Error> {
     Ok(root)
 }
 
-/// Append relabels for the package forms the evaluator derives from
-/// [`VIRTUAL_DIR`], beyond the virtual file names themselves. A relative
-/// sibling import (`.helper`) in the un-imported form fails naming the
-/// virtual package: `pkgpath .fleetr-virtual-manifest.helper`,
+/// Append relabels for the package forms the evaluator derives from a
+/// package directory `dir` whose last component is `package`, beyond the
+/// file names themselves. A relative sibling import (`.helper`) that fails
+/// names the package: `pkgpath .fleetr-virtual-manifest.helper`,
 /// `Cannot find the module .helper from fleetr-virtual-manifest/helper`,
-/// `module '.fleetr-virtual-manifest.helper'`. Stripping the virtual
-/// package prefix leaves the import as the user wrote it (`.helper`,
-/// `helper`); a bare mention of the package becomes `manifest`. Call this
-/// after the virtual file relabels, which must match first.
-fn push_virtual_package_relabels(relabels: &mut Vec<(String, String)>) {
+/// `module '.fleetr-virtual-manifest.helper'`. Stripping the package
+/// prefix leaves the import as the user wrote it (`.helper`, `helper`); a
+/// bare mention of the package becomes `manifest`. Call this after the
+/// file relabels, which must match first.
+fn push_package_relabels(relabels: &mut Vec<(String, String)>, dir: &str, package: &str) {
     for (from, to) in [
-        (format!("{VIRTUAL_DIR}/"), String::new()),
-        (format!("{VIRTUAL_PACKAGE}/"), String::new()),
-        (format!(".{VIRTUAL_PACKAGE}."), ".".to_string()),
-        (format!("{VIRTUAL_PACKAGE}."), String::new()),
-        (format!(".{VIRTUAL_PACKAGE}"), ".".to_string()),
-        (VIRTUAL_PACKAGE.to_string(), "manifest".to_string()),
+        (format!("{dir}/"), String::new()),
+        (format!("{package}/"), String::new()),
+        (format!(".{package}."), ".".to_string()),
+        (format!("{package}."), String::new()),
+        (format!(".{package}"), ".".to_string()),
+        (package.to_string(), "manifest".to_string()),
     ] {
         relabels.push((from, to));
     }
+}
+
+/// A temporary package directory, removed on drop (success and failure
+/// alike). Removing it removes the symlinks inside it, never their targets.
+struct TempPackage {
+    root: PathBuf,
+}
+
+impl Drop for TempPackage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// The name source `i` is written under in the temporary package. Indexed,
+/// so two manifests sharing a basename (or one named `fleetr.k`) cannot
+/// collide with each other or with the schema; error locations are
+/// relabelled back to the names as given.
+fn temp_source_name(i: usize) -> String {
+    format!("fleetr-manifest-{i}.k")
+}
+
+/// Materialise the un-imported form of `sources` as a temporary package so
+/// sibling imports resolve: the generated schema and the manifest texts are
+/// written into a fresh directory, and every entry of each manifest's own
+/// directory is symlinked beside them. Linking the whole directory (not
+/// only the packages the manifest imports directly) is what lets a sibling
+/// package's own plain imports resolve too: the evaluator anchors those at
+/// the package root, not at the sibling's real location (probed against
+/// kcl v0.13.3, as were the plain and relative `.helper` forms and a
+/// single-file `helper.k` sibling; a stray `.k` file in the package root
+/// is not loaded unless imported). Two entries are never linked: `fleetr.k`
+/// (a schema file beside the manifest must not shadow the generated one)
+/// and `kcl.mod` (its package name and dependencies are the manifest
+/// directory's, not this program's). Giving the evaluator the real paths
+/// alongside a virtual schema instead evaluates to an empty program, and
+/// `work_dir` alone does not anchor virtual names (both probed).
+///
+/// Returns the guard, the evaluator file names (schema first), and the
+/// relabels back to the names as given. `Ok(None)` when the form cannot be
+/// represented faithfully — manifests in different directories whose
+/// entries collide under one name with different targets, or a platform
+/// without symlinks — and the caller falls back to the virtual form with
+/// its hint.
+/// What `materialise_sibling_package` hands back: the guard, the evaluator
+/// file names, and the relabels.
+type SiblingPackage = (TempPackage, Vec<String>, Vec<(String, String)>);
+
+#[cfg(unix)]
+fn materialise_sibling_package(
+    sources: &[Source],
+    schema: &str,
+) -> Result<Option<SiblingPackage>, Error> {
+    use std::collections::BTreeMap;
+    // Entry name -> (absolute target, directory part of the name as given).
+    let mut entries: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
+    for s in sources {
+        let path = s.path.as_deref().expect("caller checked real paths");
+        let absolute = std::path::absolute(path)
+            .map_err(|e| Error::Manifest(format!("{}: {e}", s.display)))?;
+        let dir = absolute.parent().unwrap_or(Path::new("/"));
+        let display_dir = Path::new(&s.display)
+            .parent()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default();
+        let listing = std::fs::read_dir(dir).map_err(|e| {
+            Error::Manifest(format!(
+                "cannot list {} for sibling packages: {e}",
+                s.display
+            ))
+        })?;
+        for entry in listing {
+            let entry = entry.map_err(|e| {
+                Error::Manifest(format!(
+                    "cannot list {} for sibling packages: {e}",
+                    s.display
+                ))
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == SCHEMA_FILE
+                || name == "kcl.mod"
+                || (0..sources.len()).any(|j| name == temp_source_name(j))
+            {
+                continue;
+            }
+            let target = dir.join(&name);
+            match entries.get(&name) {
+                // The same entry reached from two manifests in one
+                // directory is fine; one name for two different targets
+                // cannot be represented in a single package directory.
+                Some((old, _)) if canonical(old) != canonical(&target) => return Ok(None),
+                Some(_) => {}
+                None => {
+                    entries.insert(name, (target, display_dir.clone()));
+                }
+            }
+        }
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("fleetr-manifest-{}-{n}", std::process::id()));
+        match std::fs::create_dir(&root) {
+            Ok(()) => break root,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(Error::Manifest(format!(
+                    "cannot materialise the manifest package at {}: {e}",
+                    root.display()
+                )))
+            }
+        }
+    };
+    let package = TempPackage { root };
+    let write = |name: &str, body: &str| -> Result<PathBuf, Error> {
+        let path = package.root.join(name);
+        std::fs::write(&path, body).map_err(|e| {
+            Error::Manifest(format!(
+                "cannot materialise the manifest package at {}: {e}",
+                path.display()
+            ))
+        })?;
+        Ok(path)
+    };
+    let mut filenames = Vec::new();
+    let mut relabels: Vec<(String, String)> = Vec::new();
+    let schema_path = write(SCHEMA_FILE, schema)?;
+    relabels.push((schema_path.display().to_string(), SCHEMA_FILE.to_string()));
+    filenames.push(schema_path.display().to_string());
+    for (i, s) in sources.iter().enumerate() {
+        let path = write(&temp_source_name(i), &s.code)?;
+        relabels.push((path.display().to_string(), s.display.clone()));
+        filenames.push(path.display().to_string());
+    }
+    for (name, (target, display_dir)) in &entries {
+        std::os::unix::fs::symlink(target, package.root.join(name)).map_err(|e| {
+            Error::Manifest(format!(
+                "cannot link sibling package {} into the manifest package: {e}",
+                target.display()
+            ))
+        })?;
+        // Errors inside a sibling name its canonical real path (the
+        // evaluator resolves the symlink); put it back in the spelling the
+        // manifest was given in.
+        let shown = if display_dir.is_empty() {
+            name.clone()
+        } else {
+            format!("{display_dir}/{name}")
+        };
+        relabels.push((canonical(target).display().to_string(), shown.clone()));
+        relabels.push((target.display().to_string(), shown));
+    }
+    // A missing sibling is named under the temporary root; anchor it at the
+    // first manifest's directory as given instead.
+    let first_dir = Path::new(&sources[0].display)
+        .parent()
+        .map(|d| d.display().to_string())
+        .unwrap_or_default();
+    let prefix = if first_dir.is_empty() {
+        String::new()
+    } else {
+        format!("{first_dir}/")
+    };
+    relabels.push((format!("{}/", package.root.display()), prefix));
+    let package_name = package
+        .root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    push_package_relabels(
+        &mut relabels,
+        &package.root.display().to_string(),
+        &package_name,
+    );
+    Ok(Some((package, filenames, relabels)))
+}
+
+/// `path` canonicalised, or itself when that fails (a dangling symlink
+/// beside the manifest is linked as-is and only errors if imported).
+#[cfg(unix)]
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(not(unix))]
+fn materialise_sibling_package(
+    _sources: &[Source],
+    _schema: &str,
+) -> Result<Option<SiblingPackage>, Error> {
+    Ok(None)
 }
 
 fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Error> {
@@ -320,7 +515,7 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
     let imported = sources.iter().any(|s| imports_fleetr(&s.code));
     // Sibling imports only fail to resolve in the un-imported form; in the
     // import form a missing sibling is a plain missing package, no hint.
-    let sibling_imports: Vec<String> = if imported {
+    let mut sibling_imports: Vec<String> = if imported {
         Vec::new()
     } else {
         sources
@@ -328,6 +523,9 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
             .flat_map(|s| other_imports(&s.code))
             .collect()
     };
+    // Held until evaluation finishes so the temporary package (when the
+    // un-imported sibling form below materialises one) outlives it.
+    let mut temp_package: Option<TempPackage> = None;
     if imported {
         // Import form: the schema lives on disk as package `fleetr`. Passing it
         // as an external package (not only `work_dir`) is what lets a manifest
@@ -366,16 +564,39 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
                 exec.k_filename_list.push(virtual_name);
                 exec.k_code_list.push(s.code.clone());
             }
-            push_virtual_package_relabels(&mut relabels);
+            push_package_relabels(&mut relabels, VIRTUAL_DIR, VIRTUAL_PACKAGE);
         }
+    } else if let Some((package, filenames, package_relabels)) =
+        if sibling_imports.is_empty() || !sources.iter().all(|s| s.path.is_some()) {
+            None
+        } else {
+            // Un-imported form with sibling imports and real paths: the
+            // schema joins the manifest's package in a temporary directory
+            // with the manifest's directory entries linked beside it, so
+            // sibling packages resolve (see `materialise_sibling_package`).
+            materialise_sibling_package(sources, &schema)?
+        }
+    {
+        exec.work_dir = package.root.display().to_string();
+        exec.k_filename_list = filenames;
+        exec.k_code_list.push(schema);
+        exec.k_code_list
+            .extend(sources.iter().map(|s| s.code.clone()));
+        relabels.extend(package_relabels);
+        temp_package = Some(package);
+        // A missing sibling here is a plain missing package, as in the
+        // import form: no hint.
+        sibling_imports.clear();
     } else {
         // Un-imported form: the schema joins the manifest's package in memory.
-        // shortcut: sibling package imports do not resolve in this form (the
-        // virtual names have no directory to resolve against, and giving the
-        // evaluator the real path alongside the virtual schema evaluates to
-        // an empty program, probed against kcl v0.13.3); manifests that import
-        // sibling packages also `import fleetr`. Revisit if the evaluator
-        // learns to anchor in-memory sources at a directory.
+        // shortcut: sibling package imports do not resolve for in-memory
+        // sources (the virtual names have no directory to resolve against,
+        // and giving the evaluator the real path alongside the virtual
+        // schema evaluates to an empty program, probed against kcl
+        // v0.13.3); those manifests also `import fleetr`, as the hint
+        // says. Sources with real paths take the temporary-package form
+        // above instead. Revisit if the evaluator learns to anchor
+        // in-memory sources at a directory.
         // hypothesis (verified by the `real_path` tests): when the name given
         // to the evaluator exists on disk it is resolved as a real file and
         // the supplied text is not evaluated, giving an empty result.
@@ -393,8 +614,9 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
             exec.k_filename_list.push(virtual_name);
             exec.k_code_list.push(s.code.clone());
         }
-        push_virtual_package_relabels(&mut relabels);
+        push_package_relabels(&mut relabels, VIRTUAL_DIR, VIRTUAL_PACKAGE);
     }
+    let _ = &temp_package;
     let relabel = |msg: String| {
         let mut msg = msg;
         for (from, to) in &relabels {
@@ -459,4 +681,69 @@ fn collect_objects(json_result: &str) -> Result<Vec<Value>, Error> {
         }
     }
     Ok(unique)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("fleetr-ctl-kcl-{tag}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn source(dir: &Path) -> Source {
+        Source {
+            display: dir.join("main.k").display().to_string(),
+            code: "import helper\n".to_string(),
+            path: Some(dir.join("main.k")),
+        }
+    }
+
+    #[test]
+    fn sibling_package_is_cleaned_up_and_links_survive() {
+        let dir = scratch("cleanup");
+        std::fs::create_dir_all(dir.join("helper")).unwrap();
+        std::fs::write(dir.join("helper/helper.k"), "replicas = 7\n").unwrap();
+        std::fs::write(dir.join("fleetr.k"), "bogus\n").unwrap();
+        let (package, filenames, _) = materialise_sibling_package(&[source(&dir)], "schema\n")
+            .unwrap()
+            .expect("one directory cannot collide");
+        let root = package.root.clone();
+        assert_eq!(
+            std::fs::read_to_string(root.join(SCHEMA_FILE)).unwrap(),
+            "schema\n",
+            "the generated schema is not shadowed by the sibling fleetr.k"
+        );
+        assert!(root.join("helper/helper.k").exists());
+        assert_eq!(filenames.len(), 2);
+        drop(package);
+        assert!(!root.exists(), "temporary package removed on drop");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("helper/helper.k")).unwrap(),
+            "replicas = 7\n",
+            "removing the package removes links, not their targets"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn colliding_sibling_entries_fall_back() {
+        // Two manifests in different directories, each with its own
+        // `helper`: one package directory cannot hold both.
+        let a = scratch("collide-a");
+        let b = scratch("collide-b");
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir.join("helper")).unwrap();
+            std::fs::write(dir.join("helper/helper.k"), "replicas = 7\n").unwrap();
+        }
+        let got = materialise_sibling_package(&[source(&a), source(&b)], "schema\n").unwrap();
+        assert!(got.is_none());
+        std::fs::remove_dir_all(&a).ok();
+        std::fs::remove_dir_all(&b).ok();
+    }
 }

@@ -4,11 +4,12 @@
 //! returns the text to print. The `fleetr` binary owns stdin/stdout and the network.
 //! The one exception is KCL evaluation (see [`kcl`]): the evaluator reads sibling
 //! packages imported beside a manifest from disk and materialises the generated
-//! schema package in a cache directory.
+//! schema package in a cache directory (and, for an un-imported manifest
+//! importing siblings, a temporary package directory linking them).
 //! Manifests are KCL files (`*.k`, evaluated against the generated `fleetr.k`
 //! schema, see [`kcl`]; several `-f` files evaluate as one program, a file
-//! may `import fleetr` instead of using the schema names unqualified, and in
-//! that form it may import sibling packages beside the manifest) or one
+//! may `import fleetr` instead of using the schema names unqualified, and
+//! either form may import sibling packages beside the manifest) or one
 //! JSON object (or an array of them) in the canonical resource form plus a
 //! top-level `kind` field. The server re-validates both.
 
