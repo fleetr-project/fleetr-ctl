@@ -1123,6 +1123,58 @@ fn validate_with_a_missing_sibling_package_fails_with_a_located_error() {
 }
 
 #[test]
+fn editor_layout_beside_the_manifest_does_not_duplicate_the_fleetr_package() {
+    // The editor-completion layout (fleetr-schema docs/kcl-ergonomics.md
+    // section 3): `kcl.mod` plus `fleetr/fleetr.k` beside the manifest.
+    // The local copy here is stale on purpose (it defines nothing), so
+    // evaluation must use ctl's embedded schema: neither fail with the
+    // `fleetr` module "found multiple times" nor resolve against the
+    // stale copy. Sibling packages beside it keep resolving, in both
+    // forms.
+    let unimported_sibling = format!(
+        "import helper\n{}",
+        WEB_IN_SCOPE.replace("replicas = 2", "replicas = helper.replicas")
+    );
+    for (tag, text, replicas) in [
+        ("editor-import", WEB_IMPORTED.to_string(), 2),
+        ("editor-import-sibling", sibling_manifest(), 7),
+        ("editor-unimported-sibling", unimported_sibling, 7),
+    ] {
+        let dir = manifest_dir(tag);
+        std::fs::write(
+            dir.join("kcl.mod"),
+            "[package]\nname = \"manifests\"\nedition = \"v0.13.3\"\nversion = \"0.0.1\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("fleetr")).unwrap();
+        std::fs::write(dir.join("fleetr/fleetr.k"), "# stale editor copy\n").unwrap();
+        std::fs::create_dir_all(dir.join("helper")).unwrap();
+        std::fs::write(dir.join("helper/helper.k"), "replicas = 7\n").unwrap();
+        let main = dir.join("main.k");
+        std::fs::write(&main, &text).unwrap();
+        let objs = kcl::eval_files(&[&main], &[]);
+        // Anchored in-memory texts beside the same layout resolve too.
+        let anchored = kcl::eval_sources_anchored(&dir, &[("main.k", &text)], &[]);
+        std::fs::remove_dir_all(&dir).ok();
+        let objs = objs.unwrap_or_else(|e| panic!("{tag}: {e}"));
+        assert_eq!(objs.len(), 1, "{tag}: {objs:?}");
+        assert_eq!(objs[0]["spec"]["replicas"], replicas, "{tag}");
+        let anchored = anchored.unwrap_or_else(|e| panic!("{tag} anchored: {e}"));
+        assert_eq!(anchored[0]["spec"]["replicas"], replicas, "{tag} anchored");
+    }
+    // A flat `fleetr.k` beside the manifest (no `fleetr/` directory) must
+    // not duplicate the package either.
+    let dir = manifest_dir("editor-flat");
+    std::fs::write(dir.join("fleetr.k"), "# stale editor copy\n").unwrap();
+    let main = dir.join("main.k");
+    std::fs::write(&main, WEB_IMPORTED).unwrap();
+    let objs = kcl::eval_files(&[&main], &[]);
+    std::fs::remove_dir_all(&dir).ok();
+    let objs = objs.unwrap_or_else(|e| panic!("flat fleetr.k: {e}"));
+    assert_eq!(objs[0]["spec"]["replicas"], 2);
+}
+
+#[test]
 fn sibling_import_without_import_fleetr_resolves_beside_the_manifest() {
     // Plain and relative sibling imports evaluate in the un-imported form
     // when the manifest has a real path, with the schema names still

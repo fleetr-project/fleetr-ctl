@@ -17,7 +17,9 @@
 //! (`import helper` with `helper/helper.k` next to the manifest), in either
 //! form. In the un-imported form that takes a temporary package directory
 //! holding the schema and the manifest texts, with the manifest's directory
-//! entries linked beside them (see `materialise_sibling_package`). A caller
+//! entries linked beside them (see `materialise_sibling_package`), as does a
+//! manifest beside the editor-completion layout (a local `fleetr/` schema
+//! copy next to it), whose copy must not duplicate the provided package. A caller
 //! holding manifest texts rather than files can anchor them at the directory
 //! their sibling packages live beside instead (see
 //! [`eval_sources_anchored`]), which takes the same temporary package in
@@ -379,10 +381,13 @@ fn temp_source_name(i: usize) -> String {
 /// the package root, not at the sibling's real location (probed against
 /// kcl v0.13.3, as were the plain and relative `.helper` forms and a
 /// single-file `helper.k` sibling; a stray `.k` file in the package root
-/// is not loaded unless imported). Two entries are never linked: `fleetr.k`
-/// (a schema file beside the manifest must not shadow the generated one)
-/// and `kcl.mod` (its package name and dependencies are the manifest
-/// directory's, not this program's). Giving the evaluator the real paths
+/// is not loaded unless imported). Three entries are never linked: the
+/// `fleetr` package directory and a flat `fleetr.k` (the editor-completion
+/// layout puts a copy of the schema beside the manifest; linking it would
+/// duplicate the `fleetr` module ctl itself provides, and the embedded
+/// schema is authoritative for evaluation even when the editor copy has
+/// drifted) and `kcl.mod` (its package name and dependencies are the
+/// manifest directory's, not this program's). Giving the evaluator the real paths
 /// alongside a virtual schema instead evaluates to an empty program, and
 /// `work_dir` alone does not anchor virtual names (both probed).
 ///
@@ -423,6 +428,7 @@ fn materialise_sibling_package(
             })?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if name == SCHEMA_FILE
+                || name == "fleetr"
                 || name == "kcl.mod"
                 || (0..sources.len()).any(|j| name == temp_source_name(j))
             {
@@ -606,16 +612,34 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
             pkg_name: "fleetr".to_string(),
             pkg_path: root.join("fleetr").display().to_string(),
         }];
-        let mut anchored_package = false;
-        if !sibling_imports.is_empty() && sources.iter().all(|s| s.anchor.is_some()) {
-            // Anchored in-memory texts with sibling imports: evaluate the
-            // supplied texts from the temporary package (linked anchor
-            // entries beside them), so siblings resolve beside the anchor
-            // and a same-named file there is never evaluated instead. The
-            // schema still arrives as the external `fleetr` package above.
-            // A missing sibling here is a plain missing package: no hint.
-            // When the package cannot be materialised (no symlinks), fall
-            // through to the virtual form and its hint.
+        // Two rooted forms evaluate from the temporary package (linked
+        // directory entries beside the supplied texts; the schema still
+        // arrives as the external `fleetr` package above):
+        // - anchored in-memory texts with sibling imports, so siblings
+        //   resolve beside the anchor and a same-named file there is
+        //   never evaluated instead;
+        // - any rooted source beside the editor-completion layout (a
+        //   local `fleetr/` package or flat `fleetr.k` next to the
+        //   manifest): evaluating at the real path would find the
+        //   `fleetr` module twice, in the manifest's own package and in
+        //   the vendor package, while the temporary package links
+        //   everything except the entries ctl itself provides.
+        // A missing sibling in either form is a plain missing package: no
+        // hint. When the package cannot be materialised (colliding
+        // entries, no symlinks), fall through to the forms below.
+        let rooted = sources
+            .iter()
+            .all(|s| s.path.is_some() || s.anchor.is_some());
+        let editor_layout = rooted
+            && sources.iter().any(|s| {
+                sibling_dir(s).is_some_and(|(dir, _)| {
+                    dir.join("fleetr").exists() || dir.join(SCHEMA_FILE).exists()
+                })
+            });
+        let mut temp_form = false;
+        if editor_layout
+            || (!sibling_imports.is_empty() && sources.iter().all(|s| s.anchor.is_some()))
+        {
             if let Some((package, filenames, package_relabels)) =
                 materialise_sibling_package(sources, &schema, false)?
             {
@@ -625,10 +649,10 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
                 relabels.extend(package_relabels);
                 temp_package = Some(package);
                 sibling_imports.clear();
-                anchored_package = true;
+                temp_form = true;
             }
         }
-        if anchored_package {
+        if temp_form {
             // Filenames and code are set above.
         } else if sources.iter().all(|s| s.path.is_some()) {
             // A missing sibling here is a plain missing package: no hint.
