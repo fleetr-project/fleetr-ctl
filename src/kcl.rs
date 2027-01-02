@@ -23,9 +23,12 @@
 //! holding manifest texts rather than files can anchor them at the directory
 //! their sibling packages live beside instead (see
 //! [`eval_sources_anchored`]), which takes the same temporary package in
-//! either form; an unanchored in-memory source has no directory to link or
-//! anchor at, so its sibling imports keep failing in either form, with a
-//! hint to evaluate the manifest from its real path.
+//! either form, as does an unanchored in-memory source whose name carries
+//! a directory (`manifests/main.k`): that directory is where its sibling
+//! packages live. Only a bare in-memory name (`main.k`, `buffer-1`) has no
+//! directory to link or anchor at, so its sibling imports keep failing in
+//! either form, with a hint to name it with its directory, anchor it, or
+//! evaluate the manifest from its real path.
 
 use crate::Error;
 use kcl_api::gpyrpc::{Argument, ExecProgramArgs, ExternalPkg};
@@ -62,20 +65,27 @@ struct Source {
 
 /// The directory sibling imports of `source` resolve beside, as a path to
 /// list and as the spelling error locations should carry for entries in it
-/// (the anchor as given, or the directory part of the manifest path as
-/// given). `None` for an unanchored in-memory source.
+/// (the anchor as given, or the directory part of the manifest path or
+/// in-memory name as given). `None` only for an in-memory source whose
+/// name carries no directory: there is nowhere its siblings could live.
 fn sibling_dir(source: &Source) -> Option<(PathBuf, String)> {
     if let Some(anchor) = &source.anchor {
         let shown = anchor.display().to_string();
         return Some((anchor.clone(), shown.trim_end_matches('/').to_string()));
     }
-    let path = source.path.as_deref()?;
-    let dir = path.parent().unwrap_or(Path::new(""));
-    let shown = Path::new(&source.display)
-        .parent()
-        .map(|d| d.display().to_string())
-        .unwrap_or_default();
-    Some((dir.to_path_buf(), shown))
+    if let Some(path) = source.path.as_deref() {
+        let dir = path.parent().unwrap_or(Path::new(""));
+        let shown = Path::new(&source.display)
+            .parent()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default();
+        return Some((dir.to_path_buf(), shown));
+    }
+    // Unanchored in-memory source: the directory in its name, if any, is
+    // where its sibling packages live, so it anchors them exactly as an
+    // explicit anchor would. A bare name has no directory part.
+    let dir = Path::new(&source.display).parent()?;
+    (!dir.as_os_str().is_empty()).then(|| (dir.to_path_buf(), dir.display().to_string()))
 }
 
 /// Evaluate `code` (named `filename` in error locations). `defines` are
@@ -85,7 +95,11 @@ pub fn eval(filename: &str, code: &str, defines: &[String]) -> Result<Vec<Value>
 }
 
 /// Evaluate several manifest texts as one program; each is named in error
-/// locations by the name paired with it.
+/// locations by the name paired with it. A name carrying a directory
+/// (`manifests/main.k`) also anchors sibling package imports at that
+/// directory, in both forms, exactly as [`eval_sources_anchored`] does;
+/// the supplied text is evaluated, never a same-named file there. A bare
+/// name has no directory to resolve siblings against.
 pub fn eval_sources(sources: &[(&str, &str)], defines: &[String]) -> Result<Vec<Value>, Error> {
     let sources: Vec<Source> = sources
         .iter()
@@ -228,8 +242,9 @@ fn other_imports(code: &str) -> Vec<String> {
 /// [`eval_program`]).
 const SIBLING_IMPORT_HINT: &str = concat!(
     "hint: sibling package imports resolve beside a manifest file on disk; ",
-    "evaluate the manifest from its real path (an in-memory source has no ",
-    "directory to resolve against, in either form)"
+    "evaluate the manifest from its real path, anchor the in-memory source ",
+    "at its directory, or name it with its directory (a bare in-memory ",
+    "name has no directory to resolve against, in either form)"
 );
 
 /// True when `msg` is the evaluator failing to resolve one of `imports`,
@@ -586,10 +601,10 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
         ..Default::default()
     };
     let imported = sources.iter().any(|s| imports_fleetr(&s.code));
-    // Sibling imports fail to resolve whenever the sources are not all
-    // rooted (a real path or an anchor directory), in either form:
-    // unanchored in-memory sources evaluate under virtual names with no
-    // directory to resolve against. Collect them for the hint (and to
+    // Sibling imports fail to resolve whenever a source has no directory
+    // to resolve against (no real path, no anchor, and a bare in-memory
+    // name), in either form: such sources evaluate under virtual names.
+    // Collect the imports for the hint (and to
     // decide whether to materialise the temporary package below); the
     // branches where a real path or an anchor resolves the imports clear
     // the list, since a missing sibling there is a plain missing package,
@@ -615,9 +630,10 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
         // Two rooted forms evaluate from the temporary package (linked
         // directory entries beside the supplied texts; the schema still
         // arrives as the external `fleetr` package above):
-        // - anchored in-memory texts with sibling imports, so siblings
-        //   resolve beside the anchor and a same-named file there is
-        //   never evaluated instead;
+        // - in-memory texts with sibling imports and a directory to
+        //   resolve them against (an explicit anchor, or the directory in
+        //   the source's name), so siblings resolve beside it and a
+        //   same-named file there is never evaluated instead;
         // - any rooted source beside the editor-completion layout (a
         //   local `fleetr/` package or flat `fleetr.k` next to the
         //   manifest): evaluating at the real path would find the
@@ -627,10 +643,15 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
         // A missing sibling in either form is a plain missing package: no
         // hint. When the package cannot be materialised (colliding
         // entries, no symlinks), fall through to the forms below.
-        let rooted = sources
+        // The editor-layout probe reads a directory from disk, so it
+        // only applies to sources that name one explicitly (a real path
+        // or an anchor); an unanchored source named with a directory
+        // reaches the temporary package through its sibling imports
+        // below, and without them keeps evaluating virtually.
+        let explicitly_rooted = sources
             .iter()
             .all(|s| s.path.is_some() || s.anchor.is_some());
-        let editor_layout = rooted
+        let editor_layout = explicitly_rooted
             && sources.iter().any(|s| {
                 sibling_dir(s).is_some_and(|(dir, _)| {
                     dir.join("fleetr").exists() || dir.join(SCHEMA_FILE).exists()
@@ -638,7 +659,9 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
             });
         let mut temp_form = false;
         if editor_layout
-            || (!sibling_imports.is_empty() && sources.iter().all(|s| s.anchor.is_some()))
+            || (!sibling_imports.is_empty()
+                && sources.iter().all(|s| sibling_dir(s).is_some())
+                && !sources.iter().all(|s| s.path.is_some()))
         {
             if let Some((package, filenames, package_relabels)) =
                 materialise_sibling_package(sources, &schema, false)?
@@ -685,21 +708,19 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
             }
             push_package_relabels(&mut relabels, VIRTUAL_DIR, VIRTUAL_PACKAGE);
         }
-    } else if let Some((package, filenames, package_relabels)) = if sibling_imports.is_empty()
-        || !sources
-            .iter()
-            .all(|s| s.path.is_some() || s.anchor.is_some())
+    } else if let Some((package, filenames, package_relabels)) =
+        if sibling_imports.is_empty() || !sources.iter().all(|s| sibling_dir(s).is_some()) {
+            None
+        } else {
+            // Un-imported form with sibling imports and a directory for
+            // every source (real paths, anchored texts, or in-memory names
+            // carrying their directory): the schema joins the manifest's
+            // package in a temporary directory with that directory's entries
+            // linked beside it, so sibling packages resolve (see
+            // `materialise_sibling_package`).
+            materialise_sibling_package(sources, &schema, true)?
+        }
     {
-        None
-    } else {
-        // Un-imported form with sibling imports and rooted sources
-        // (real paths or anchored texts): the schema joins the
-        // manifest's package in a temporary directory with the
-        // manifest's directory (or anchor) entries linked beside it,
-        // so sibling packages resolve (see
-        // `materialise_sibling_package`).
-        materialise_sibling_package(sources, &schema, true)?
-    } {
         exec.work_dir = package.root.display().to_string();
         exec.k_filename_list = filenames;
         exec.k_code_list.push(schema);
@@ -712,15 +733,18 @@ fn eval_program(sources: &[Source], defines: &[String]) -> Result<Vec<Value>, Er
         sibling_imports.clear();
     } else {
         // Un-imported form: the schema joins the manifest's package in memory.
-        // shortcut: sibling package imports do not resolve for unanchored
-        // in-memory sources, in either form (the virtual names have no
-        // directory to resolve against, and giving the evaluator the real
-        // path alongside the virtual schema evaluates to an empty program,
-        // probed against kcl v0.13.3). Sources with real paths resolve
-        // siblings in both forms, and anchored in-memory sources
-        // (`eval_sources_anchored`) resolve them through the
-        // temporary-package form in both forms. Revisit if the evaluator
-        // learns to anchor in-memory sources at a directory.
+        // shortcut: sibling package imports do not resolve for an
+        // in-memory source whose name carries no directory, in either
+        // form (the virtual names have no directory to resolve against,
+        // and giving the evaluator the real path alongside the virtual
+        // schema evaluates to an empty program, probed against kcl
+        // v0.13.3). Sources with real paths, anchored in-memory sources
+        // (`eval_sources_anchored`), and unanchored sources named with
+        // their directory all resolve siblings in both forms, the last
+        // two through the temporary-package form. What remains is only
+        // the bare name, which names nowhere a sibling could live;
+        // revisit if a caller ever needs it anchored implicitly (for
+        // example at the process working directory).
         // hypothesis (verified by the `real_path` tests): when the name given
         // to the evaluator exists on disk it is resolved as a real file and
         // the supplied text is not evaluated, giving an empty result.

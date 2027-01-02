@@ -1487,6 +1487,90 @@ fn anchored_missing_sibling_errors_without_the_unanchored_hint() {
 }
 
 #[test]
+fn unanchored_source_named_with_its_directory_resolves_siblings_in_both_forms() {
+    // No anchor argument and no real path: the directory carried by the
+    // in-memory source's name is where its sibling packages live, so both
+    // forms resolve them through the temporary package, exactly as an
+    // anchored source does. The supplied text is evaluated, never a
+    // same-named file in that directory.
+    let forms: Vec<(&str, String)> = vec![
+        ("import fleetr", sibling_manifest()),
+        (
+            "un-imported",
+            format!(
+                "import helper\n{}",
+                WEB_IN_SCOPE.replace("replicas = 2", "replicas = helper.replicas")
+            ),
+        ),
+        (
+            "un-imported relative",
+            format!(
+                "import .helper\n{}",
+                WEB_IN_SCOPE.replace("replicas = 2", "replicas = helper.replicas")
+            ),
+        ),
+    ];
+    for (form, text) in forms {
+        let dir = manifest_dir("sibling-unanchored-named");
+        std::fs::create_dir_all(dir.join("helper")).unwrap();
+        std::fs::write(dir.join("helper/helper.k"), "replicas = 7\n").unwrap();
+        // A valid manifest at the named path, replicas 99: evaluating the
+        // file on disk instead of the supplied text would show 99. A flat
+        // editor-copy schema beside it must not shadow the generated one.
+        std::fs::write(
+            dir.join("main.k"),
+            WEB_IN_SCOPE.replace("replicas = 2", "replicas = 99"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("fleetr.k"), "bogus\n").unwrap();
+        let name = dir.join("main.k").display().to_string();
+        let objs = kcl::eval_sources(&[(&name, &text)], &[]);
+        std::fs::remove_dir_all(&dir).ok();
+        let objs = objs.unwrap_or_else(|e| panic!("{form}: {e}"));
+        assert_eq!(objs.len(), 1, "{form}: {objs:?}");
+        assert_eq!(
+            objs[0]["spec"]["replicas"], 7,
+            "{form}: supplied text and helper win over the file on disk"
+        );
+    }
+
+    // Error locations still name the real source as given, and an error
+    // inside the sibling names its real path under that directory.
+    let dir = manifest_dir("sibling-unanchored-named-err");
+    std::fs::create_dir_all(dir.join("helper")).unwrap();
+    std::fs::write(dir.join("helper/helper.k"), "replicas = 7\n").unwrap();
+    let name = dir.join("buffer.k").display().to_string();
+    let bad = "import helper\nx = Deployment {metadata.name = 5}\n";
+    let msg = kcl::eval_sources(&[(&name, bad)], &[])
+        .unwrap_err()
+        .to_string();
+    assert!(msg.contains(&name), "real source named: {msg}");
+    assert!(
+        !msg.contains("fleetr-manifest-") && !msg.contains("fleetr-virtual"),
+        "no temporary or virtual name: {msg}"
+    );
+
+    std::fs::write(dir.join("helper/helper.k"), "replicas: int = \"seven\"\n").unwrap();
+    let text = format!(
+        "import helper\n{}",
+        WEB_IN_SCOPE.replace("replicas = 2", "replicas = helper.replicas")
+    );
+    let msg = kcl::eval_sources(&[(&name, &text)], &[])
+        .unwrap_err()
+        .to_string();
+    let sibling = dir.join("helper/helper.k");
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(
+        msg.contains(&format!("{}:", sibling.display())),
+        "error names the sibling real path: {msg}"
+    );
+    assert!(
+        !msg.contains("fleetr-manifest-") && !msg.contains("fleetr-virtual"),
+        "no temporary or virtual name: {msg}"
+    );
+}
+
+#[test]
 fn type_error_without_import_fleetr_has_no_sibling_hint() {
     // A plain type error is unrelated to imports: no hint, whether or not
     // the manifest imports something resolvable or mentions a sibling
